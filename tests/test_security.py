@@ -9,6 +9,7 @@ from backend.security import (
     ValidatedTarget,
     build_pinned_request,
     is_ip_allowed,
+    mask_headers,
     sanitize_headers,
     sanitize_text,
     validate_target_url,
@@ -264,3 +265,22 @@ def test_sanitize_headers_rejects_invalid(headers):
 def test_sanitize_text_strips_control_chars_and_truncates():
     assert sanitize_text("ok\x00\x1b[31m\nline\tTab\u200b", 100) == "ok[31m\nline\tTab"
     assert sanitize_text("abcdef", 3) == "abc"
+
+
+# ---------------------------------------------------------- log masking --
+def test_mask_headers_hides_credentials():
+    masked = mask_headers(
+        {
+            "Authorization": "Bearer sk-live-123456",
+            "X-API-Key": "abc123",
+            "Cookie": "session=xyz",
+            "X-Env": "staging",
+        }
+    )
+    assert masked == {
+        "Authorization": "Bearer ***",
+        "X-API-Key": "***",
+        "Cookie": "***",
+        "X-Env": "staging",
+    }
+    assert "sk-live" not in str(masked)

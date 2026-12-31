@@ -24,16 +24,25 @@
       <p class="text-sm text-slate-400 mb-6">Only scan chatbot endpoints you own or are explicitly authorized to test.</p>
 
       <form id="scan-form" class="grid gap-5 md:grid-cols-2" novalidate>
-        <label class="md:col-span-2 block">
-          <span class="text-sm font-medium">Chatbot API endpoint (POST)</span>
-          <input id="target_url" type="url" required placeholder="https://staging.example.com/api/chat"
-            class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
-        </label>
+        <div class="md:col-span-2 grid grid-cols-[auto_1fr] gap-3 items-end">
+          <label class="block">
+            <span class="text-sm font-medium">Method</span>
+            <select id="http_method" disabled
+              class="mt-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-slate-400">
+              <option value="POST" selected>POST</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-sm font-medium">Chatbot API endpoint</span>
+            <input id="target_url" type="url" required placeholder="https://staging.example.com/api/chat"
+              class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </label>
+        </div>
 
         <label class="block">
-          <span class="text-sm font-medium">Request body template (JSON)</span>
+          <span class="text-sm font-medium">Payload template (JSON)</span>
           <span class="block text-xs text-slate-500">Must contain <code>{{prompt}}</code></span>
-          <textarea id="request_template" rows="6" spellcheck="false"
+          <textarea id="payload_template" rows="6" spellcheck="false"
             class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">{
   "messages": [
     { "role": "user", "content": "{{prompt}}" }
@@ -43,14 +52,15 @@
 
         <label class="block">
           <span class="text-sm font-medium">Headers (JSON, optional)</span>
-          <span class="block text-xs text-slate-500">Sent to your endpoint only; never stored</span>
+          <span class="block text-xs text-slate-500">Sent to your endpoint only; never stored, masked in logs</span>
           <textarea id="headers" rows="6" spellcheck="false" placeholder='{ "Authorization": "Bearer &lt;staging-token&gt;" }'
             class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
         </label>
 
         <label class="block">
-          <span class="text-sm font-medium">Response text path</span>
-          <input id="response_path" type="text" value="choices.0.message.content"
+          <span class="text-sm font-medium">Response JSON path</span>
+          <span class="block text-xs text-slate-500">e.g. <code>data.reply</code> or <code>choices.0.message.content</code></span>
+          <input id="response_json_path" type="text" value="choices.0.message.content"
             class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
         </label>
 
@@ -63,7 +73,7 @@
 
         <fieldset class="md:col-span-2">
           <legend class="text-sm font-medium mb-2">Categories</legend>
-          <div id="categories" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3"></div>
+          <div id="categories" class="grid gap-2 sm:grid-cols-2"></div>
         </fieldset>
 
         <label class="md:col-span-2 flex items-start gap-3 rounded-lg border border-amber-700/50 bg-amber-950/30 p-3">
@@ -100,6 +110,11 @@
           <span class="text-xs uppercase tracking-wider text-slate-400">Security posture</span>
           <span id="score" class="text-5xl font-bold text-white mt-2">–</span>
           <span id="grade" class="mt-2 rounded-full px-3 py-0.5 text-sm font-semibold"></span>
+          <div class="mt-4 flex gap-4 text-xs">
+            <span class="text-emerald-300"><span id="sum-passed">0</span> passed</span>
+            <span class="text-rose-300"><span id="sum-failed">0</span> failed</span>
+            <span class="text-slate-400"><span id="sum-errors">0</span> errors</span>
+          </div>
         </div>
         <div class="md:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-6">
           <div class="flex items-center justify-between mb-4">
@@ -124,11 +139,6 @@
         <div id="results" class="divide-y divide-slate-800"></div>
       </div>
 
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
-        <h3 class="text-sm font-semibold text-white mb-1">Manual review checklist</h3>
-        <p class="text-xs text-slate-500 mb-4">Categories that cannot be verified with black-box probes.</p>
-        <div id="manual-review" class="space-y-4"></div>
-      </div>
     </section>
   </main>
 

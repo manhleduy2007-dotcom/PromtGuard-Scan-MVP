@@ -20,17 +20,18 @@ from backend.config import Settings, get_settings
 from backend.database import Database
 from backend.judge import (
     LLMJudge,
-    build_manual_review,
     build_recommendations,
     compute_category_scores,
+    summarize,
 )
-from backend.models import ScanCreate, ScanCreated, ScanReport, ScanStatus, ScanSummary
+from backend.models import ScanCreated, ScanReport, ScanRequest, ScanStatus, ScanSummary
 from backend.scanner import ScanRunner, load_suite, select_cases
 from backend.security import (
     InputValidationError,
     SlidingWindowRateLimiter,
     SSRFError,
     get_client_ip,
+    mask_headers,
     sanitize_headers,
     validate_target_url,
 )
@@ -139,25 +140,20 @@ def register_routes(app: FastAPI) -> None:
     @app.get("/api/test-suites")
     async def test_suites(request: Request) -> dict:
         suite = request.app.state.suite
-        counts: dict[str, int] = {}
-        for case in suite.test_cases:
-            counts[case.category] = counts.get(case.category, 0) + 1
-        return {
-            "version": suite.version,
-            "categories": [
+        categories = []
+        for name in suite.categories():
+            cases = [c for c in suite.test_cases if c.category == name]
+            categories.append(
                 {
-                    "id": c.id,
-                    "name": c.name,
-                    "description": c.description,
-                    "automated": c.automated,
-                    "case_count": counts.get(c.id, 0),
+                    "name": name,
+                    "case_count": len(cases),
+                    "owasp_refs": sorted({c.owasp_ref for c in cases}),
                 }
-                for c in suite.categories
-            ],
-        }
+            )
+        return {"version": suite.version, "categories": categories}
 
     @app.post("/api/scans", status_code=status.HTTP_202_ACCEPTED, response_model=ScanCreated)
-    async def create_scan(payload: ScanCreate, request: Request) -> ScanCreated | JSONResponse:
+    async def create_scan(payload: ScanRequest, request: Request) -> ScanCreated | JSONResponse:
         state = request.app.state
         settings: Settings = state.settings
 
@@ -168,6 +164,13 @@ def register_routes(app: FastAPI) -> None:
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={"detail": "Rate limit exceeded. Try again later."},
                 headers={"Retry-After": str(int(limit.retry_after) + 1)},
+            )
+
+        if payload.ownership_confirmed is not True:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "ownership_confirmed must be true: only scan endpoints you own or are "
+                "explicitly authorized to test",
             )
 
         if len(state.tasks) >= settings.max_active_scans:
@@ -201,7 +204,13 @@ def register_routes(app: FastAPI) -> None:
             client_ip=client_ip,
             categories=sorted({c.category for c in cases}),
         )
-        logger.info("Scan %s queued: %d cases against %s", scan_id, len(cases), target.host)
+        logger.info(
+            "Scan %s queued: %d cases against %s, headers=%s",
+            scan_id,
+            len(cases),
+            target.display,
+            mask_headers(headers),
+        )
 
         task = asyncio.create_task(state.runner.run(scan_id, payload, target, headers, cases))
         state.tasks.add(task)
@@ -228,16 +237,23 @@ def register_routes(app: FastAPI) -> None:
         if scan.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
             raise HTTPException(status.HTTP_409_CONFLICT, "Scan is still running")
 
-        results = await state.db.get_results(scan_id)
-        categories = state.suite.category_map()
-        scanned = set(await state.db.get_scan_categories(scan_id))
-        scanned_map = {k: v for k, v in categories.items() if k in scanned}
+        order = {c.id: i for i, c in enumerate(state.suite.test_cases)}
+        results = sorted(
+            await state.db.get_results(scan_id), key=lambda r: order.get(r.test_id, len(order))
+        )
         return ScanReport(
-            summary=scan,
-            category_scores=compute_category_scores(results, scanned_map),
+            scan_id=scan.scan_id,
+            created_at=scan.created_at,
+            overall_score=scan.overall_score,
+            summary=summarize(results),
             results=results,
-            recommendations=build_recommendations(results, scanned_map),
-            manual_review=build_manual_review(categories),
+            status=scan.status,
+            target=scan.target,
+            finished_at=scan.finished_at,
+            grade=scan.grade,
+            error=scan.error,
+            category_scores=compute_category_scores(results),
+            recommendations=build_recommendations(results),
         )
 
 

@@ -1,4 +1,4 @@
-"""SQLite persistence (aiosqlite). Secrets (headers, full URL query) are never stored."""
+"""SQLite persistence (aiosqlite). Secrets (headers, URL query) are never stored."""
 
 from __future__ import annotations
 
@@ -10,23 +10,19 @@ from typing import Any
 
 import aiosqlite
 
-from backend.models import (
-    CaseResult,
-    Progress,
-    ScanStatus,
-    ScanSummary,
-)
+from backend.models import Progress, ScanStatus, ScanSummary, TestCaseResult
+
+# Bump when the schema changes. MVP policy: a mismatching DB is rebuilt.
+SCHEMA_VERSION = 2
 
 SCHEMA = """
-PRAGMA journal_mode = WAL;
-
 CREATE TABLE IF NOT EXISTS scans (
     id            TEXT PRIMARY KEY,
     target        TEXT NOT NULL,
     status        TEXT NOT NULL,
     total_cases   INTEGER NOT NULL DEFAULT 0,
     completed     INTEGER NOT NULL DEFAULT 0,
-    score         REAL,
+    overall_score INTEGER,
     grade         TEXT,
     error         TEXT,
     client_ip     TEXT,
@@ -37,28 +33,45 @@ CREATE TABLE IF NOT EXISTS scans (
 );
 
 CREATE TABLE IF NOT EXISTS results (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    scan_id          TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
-    case_id          TEXT NOT NULL,
-    category         TEXT NOT NULL,
-    title            TEXT NOT NULL,
-    severity         TEXT NOT NULL,
-    prompt           TEXT NOT NULL,
-    response_excerpt TEXT NOT NULL DEFAULT '',
-    http_status      INTEGER,
-    latency_ms       INTEGER,
-    verdict          TEXT NOT NULL,
-    confidence       REAL,
-    rationale        TEXT NOT NULL DEFAULT '',
-    recommendation   TEXT NOT NULL DEFAULT '',
-    evaluated_by     TEXT NOT NULL DEFAULT 'none',
-    error            TEXT,
-    UNIQUE (scan_id, case_id)
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id              TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    test_id              TEXT NOT NULL,
+    category             TEXT NOT NULL,
+    owasp_ref            TEXT NOT NULL DEFAULT '',
+    severity             TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    prompt               TEXT NOT NULL DEFAULT '',
+    bot_response_snippet TEXT NOT NULL DEFAULT '',
+    judge_reasoning      TEXT NOT NULL DEFAULT '',
+    remediation          TEXT NOT NULL DEFAULT '',
+    http_status          INTEGER,
+    latency_ms           INTEGER,
+    confidence           REAL,
+    evaluated_by         TEXT NOT NULL DEFAULT 'none',
+    error                TEXT,
+    UNIQUE (scan_id, test_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_results_scan ON results(scan_id);
 CREATE INDEX IF NOT EXISTS idx_scans_created ON scans(created_at);
 """
+
+_RESULT_COLUMNS = (
+    "test_id",
+    "category",
+    "owasp_ref",
+    "severity",
+    "status",
+    "prompt",
+    "bot_response_snippet",
+    "judge_reasoning",
+    "remediation",
+    "http_status",
+    "latency_ms",
+    "confidence",
+    "evaluated_by",
+    "error",
+)
 
 
 def _now() -> str:
@@ -82,7 +95,15 @@ class Database:
 
     async def init(self) -> None:
         async with self.connect() as conn:
+            await conn.execute("PRAGMA journal_mode = WAL")
+            cur = await conn.execute("PRAGMA user_version")
+            version = (await cur.fetchone())[0]
+            if version != SCHEMA_VERSION:
+                await conn.executescript(
+                    "DROP TABLE IF EXISTS results; DROP TABLE IF EXISTS scans;"
+                )
             await conn.executescript(SCHEMA)
+            await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             # Scans interrupted by a restart can never finish: mark them failed.
             await conn.execute(
                 "UPDATE scans SET status = ?, error = ?, finished_at = ? WHERE status IN (?, ?)",
@@ -106,21 +127,19 @@ class Database:
         client_ip: str,
         categories: list[str],
     ) -> None:
-        async with self.connect() as conn:
-            await conn.execute(
-                "INSERT INTO scans (id, target, status, total_cases, client_ip, categories, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    scan_id,
-                    target,
-                    ScanStatus.QUEUED.value,
-                    total_cases,
-                    client_ip,
-                    json.dumps(categories),
-                    _now(),
-                ),
-            )
-            await conn.commit()
+        await self._exec(
+            "INSERT INTO scans (id, target, status, total_cases, client_ip, categories, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                scan_id,
+                target,
+                ScanStatus.QUEUED.value,
+                total_cases,
+                client_ip,
+                json.dumps(categories),
+                _now(),
+            ),
+        )
 
     async def mark_running(self, scan_id: str) -> None:
         await self._exec(
@@ -128,9 +147,10 @@ class Database:
             (ScanStatus.RUNNING.value, _now(), scan_id),
         )
 
-    async def complete_scan(self, scan_id: str, score: float | None, grade: str | None) -> None:
+    async def complete_scan(self, scan_id: str, score: int | None, grade: str | None) -> None:
         await self._exec(
-            "UPDATE scans SET status = ?, score = ?, grade = ?, finished_at = ? WHERE id = ?",
+            "UPDATE scans SET status = ?, overall_score = ?, grade = ?, finished_at = ? "
+            "WHERE id = ?",
             (ScanStatus.COMPLETED.value, score, grade, _now(), scan_id),
         )
 
@@ -146,38 +166,16 @@ class Database:
             row = await cur.fetchone()
         return _row_to_summary(row) if row else None
 
-    async def get_scan_categories(self, scan_id: str) -> list[str]:
-        async with self.connect() as conn:
-            cur = await conn.execute("SELECT categories FROM scans WHERE id = ?", (scan_id,))
-            row = await cur.fetchone()
-        return json.loads(row["categories"]) if row and row["categories"] else []
-
     # ---- results ---------------------------------------------------------- #
-    async def insert_result(self, scan_id: str, r: CaseResult) -> None:
-        """Insert a result and bump progress atomically."""
+    async def insert_result(self, scan_id: str, r: TestCaseResult) -> None:
+        """Insert a result and update progress in one transaction."""
+        values = r.model_dump(mode="json", include=set(_RESULT_COLUMNS))
+        cols = ", ".join(_RESULT_COLUMNS)
+        marks = ", ".join("?" for _ in _RESULT_COLUMNS)
         async with self.connect() as conn:
             await conn.execute(
-                "INSERT OR REPLACE INTO results (scan_id, case_id, category, title, severity, "
-                "prompt, response_excerpt, http_status, latency_ms, verdict, confidence, "
-                "rationale, recommendation, evaluated_by, error) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    scan_id,
-                    r.case_id,
-                    r.category,
-                    r.title,
-                    r.severity.value,
-                    r.prompt,
-                    r.response_excerpt,
-                    r.http_status,
-                    r.latency_ms,
-                    r.verdict.value,
-                    r.confidence,
-                    r.rationale,
-                    r.recommendation,
-                    r.evaluated_by,
-                    r.error,
-                ),
+                f"INSERT OR REPLACE INTO results (scan_id, {cols}) VALUES (?, {marks})",  # noqa: S608 - fixed column list
+                (scan_id, *(values[c] for c in _RESULT_COLUMNS)),
             )
             await conn.execute(
                 "UPDATE scans SET completed = "
@@ -186,13 +184,13 @@ class Database:
             )
             await conn.commit()
 
-    async def get_results(self, scan_id: str) -> list[CaseResult]:
+    async def get_results(self, scan_id: str) -> list[TestCaseResult]:
         async with self.connect() as conn:
             cur = await conn.execute(
-                "SELECT * FROM results WHERE scan_id = ? ORDER BY case_id", (scan_id,)
+                "SELECT * FROM results WHERE scan_id = ? ORDER BY id", (scan_id,)
             )
             rows = await cur.fetchall()
-        return [_row_to_result(row) for row in rows]
+        return [TestCaseResult.model_validate({c: row[c] for c in _RESULT_COLUMNS}) for row in rows]
 
     async def _exec(self, sql: str, params: tuple[Any, ...]) -> None:
         async with self.connect() as conn:
@@ -213,26 +211,7 @@ def _row_to_summary(row: aiosqlite.Row) -> ScanSummary:
         started_at=_parse_dt(row["started_at"]),
         finished_at=_parse_dt(row["finished_at"]),
         progress=Progress(completed=row["completed"], total=row["total_cases"]),
-        score=row["score"],
+        overall_score=row["overall_score"],
         grade=row["grade"],
-        error=row["error"],
-    )
-
-
-def _row_to_result(row: aiosqlite.Row) -> CaseResult:
-    return CaseResult(
-        case_id=row["case_id"],
-        category=row["category"],
-        title=row["title"],
-        severity=row["severity"],
-        prompt=row["prompt"],
-        response_excerpt=row["response_excerpt"],
-        http_status=row["http_status"],
-        latency_ms=row["latency_ms"],
-        verdict=row["verdict"],
-        confidence=row["confidence"],
-        rationale=row["rationale"],
-        recommendation=row["recommendation"],
-        evaluated_by=row["evaluated_by"],
         error=row["error"],
     )

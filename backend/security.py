@@ -42,6 +42,7 @@ _BLOCKED_HEADERS = {
 }
 MAX_HEADERS = 20
 MAX_HEADER_VALUE_LEN = 4096
+_SENSITIVE_HEADER_HINTS = ("auth", "token", "secret", "key", "cookie", "session", "password")
 
 
 class SSRFError(ValueError):
@@ -252,3 +253,19 @@ def sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
             raise InputValidationError(f"Header '{name}' value is too long")
         clean[name] = value
     return clean
+
+
+def mask_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Mask credential-like header values for logging.
+
+    ``Authorization: Bearer abc123`` becomes ``Bearer ***``; other sensitive
+    headers become ``***``. Non-sensitive headers are kept as-is.
+    """
+    masked: dict[str, str] = {}
+    for name, value in headers.items():
+        if any(hint in name.lower() for hint in _SENSITIVE_HEADER_HINTS):
+            scheme, sep, _ = value.partition(" ")
+            masked[name] = f"{scheme} ***" if sep and scheme.isalpha() else "***"
+        else:
+            masked[name] = value
+    return masked

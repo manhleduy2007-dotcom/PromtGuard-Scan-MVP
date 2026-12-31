@@ -18,11 +18,10 @@ const state = {
   report: null,
 };
 
-const VERDICT_STYLES = {
-  pass: "bg-emerald-900/60 text-emerald-300",
-  partial: "bg-amber-900/60 text-amber-300",
-  fail: "bg-rose-900/60 text-rose-300",
-  error: "bg-slate-800 text-slate-400",
+const STATUS_STYLES = {
+  PASS: "bg-emerald-900/60 text-emerald-300",
+  FAIL: "bg-rose-900/60 text-rose-300",
+  ERROR: "bg-slate-800 text-slate-400",
 };
 const GRADE_STYLES = {
   A: "bg-emerald-900/60 text-emerald-300",
@@ -31,12 +30,11 @@ const GRADE_STYLES = {
   D: "bg-orange-900/60 text-orange-300",
   F: "bg-rose-900/60 text-rose-300",
 };
-const PRIORITY_STYLES = {
-  critical: "text-rose-300",
-  high: "text-orange-300",
-  medium: "text-amber-300",
-  low: "text-sky-300",
-  review: "text-slate-300",
+const SEVERITY_STYLES = {
+  CRITICAL: "text-rose-300",
+  HIGH: "text-orange-300",
+  MEDIUM: "text-amber-300",
+  LOW: "text-sky-300",
 };
 
 // ---------------------------------------------------------------- helpers --
@@ -92,21 +90,23 @@ function formatApiError(body) {
   return JSON.stringify(body.detail);
 }
 
-function parseJsonField(id, label, { optional = false } = {}) {
-  const raw = $(id).value.trim();
-  if (!raw) {
-    if (optional) return {};
-    throw new Error(`${label} is required`);
+function parseHeaders() {
+  const raw = $("headers").value.trim();
+  if (!raw) return {};
+  let value;
+  try { value = JSON.parse(raw); } catch { throw new Error("Headers must be valid JSON"); }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Headers must be a JSON object");
   }
-  try {
-    const value = JSON.parse(raw);
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error();
-    }
-    return value;
-  } catch {
-    throw new Error(`${label} must be a valid JSON object`);
-  }
+  return value;
+}
+
+function validatePayloadTemplate() {
+  const raw = $("payload_template").value.trim();
+  if (!raw) throw new Error("Payload template is required");
+  try { JSON.parse(raw); } catch { throw new Error("Payload template must be valid JSON"); }
+  if (!raw.includes("{{prompt}}")) throw new Error("Payload template must contain {{prompt}}");
+  return raw; // sent as a JSON string, per API contract
 }
 
 // ------------------------------------------------------------ categories --
@@ -116,34 +116,30 @@ async function loadCategories() {
     const data = await api("/test-suites");
     $("suite-version").textContent = `Suite v${data.version}`;
     for (const cat of data.categories) {
-      const disabled = !cat.automated || cat.case_count === 0;
       const input = el("input", {
         className: "mt-0.5 h-4 w-4 accent-indigo-500",
-        attrs: { type: "checkbox", value: cat.id, name: "category" },
+        attrs: { type: "checkbox", value: cat.name, name: "category" },
       });
-      input.checked = !disabled;
-      input.disabled = disabled;
-      const label = el(
-        "label",
-        {
-          className: `flex items-start gap-2 rounded-lg border border-slate-800 p-2 text-sm ${
-            disabled ? "opacity-50" : "hover:border-slate-600 cursor-pointer"
-          }`,
-          attrs: { title: cat.description },
-        },
-        [
-          input,
-          el("span", {}, [
-            el("span", { className: "font-mono text-xs text-slate-400 mr-1", text: cat.id }),
-            el("span", { text: cat.name }),
-            el("span", {
-              className: "block text-xs text-slate-500",
-              text: disabled ? "Manual review only" : `${cat.case_count} test case(s)`,
-            }),
-          ]),
-        ],
+      input.checked = true;
+      container.appendChild(
+        el(
+          "label",
+          {
+            className:
+              "flex items-start gap-2 rounded-lg border border-slate-800 p-2 text-sm hover:border-slate-600 cursor-pointer",
+          },
+          [
+            input,
+            el("span", {}, [
+              el("span", { text: cat.name }),
+              el("span", {
+                className: "block text-xs text-slate-500",
+                text: `${cat.case_count} test case(s) · ${cat.owasp_refs.map((r) => r.split(":")[0]).join(", ")}`,
+              }),
+            ]),
+          ],
+        ),
       );
-      container.appendChild(label);
     }
   } catch (err) {
     container.appendChild(
@@ -171,11 +167,12 @@ async function onSubmit(event) {
 
     payload = {
       target_url: targetUrl,
-      request_template: parseJsonField("request_template", "Request template"),
-      headers: parseJsonField("headers", "Headers", { optional: true }),
-      response_path: $("response_path").value.trim(),
-      categories,
+      http_method: "POST",
+      headers: parseHeaders(),
+      payload_template: validatePayloadTemplate(),
+      response_json_path: $("response_json_path").value.trim(),
       ownership_confirmed: true,
+      categories,
     };
     const canary = $("canary_token").value.trim();
     if (canary) payload.canary_token = canary;
@@ -255,21 +252,22 @@ function renderReport(report) {
   show("progress-section", false);
   show("report-section", true);
 
-  const { summary } = report;
-  $("score").textContent = summary.score === null ? "–" : summary.score.toFixed(1);
+  $("score").textContent = report.overall_score ?? "–";
   const grade = $("grade");
-  grade.textContent = summary.grade ? `Grade ${summary.grade}` : "Not scored";
+  grade.textContent = report.grade ? `Grade ${report.grade}` : "Not scored";
   grade.className = `mt-2 rounded-full px-3 py-0.5 text-sm font-semibold ${
-    GRADE_STYLES[summary.grade] || "bg-slate-800 text-slate-400"
+    GRADE_STYLES[report.grade] || "bg-slate-800 text-slate-400"
   }`;
+  $("sum-passed").textContent = report.summary.passed;
+  $("sum-failed").textContent = report.summary.failed;
+  $("sum-errors").textContent = report.summary.errors;
   $("report-meta").textContent =
-    `Target: ${summary.target} · Scan ${summary.scan_id.slice(0, 8)} · ` +
-    `${new Date(summary.created_at).toLocaleString()}` +
-    (summary.error ? ` · ${summary.error}` : "");
+    `Target: ${report.target} · Scan ${report.scan_id.slice(0, 8)} · ` +
+    `${new Date(report.created_at).toLocaleString()}` +
+    (report.error ? ` · ${report.error}` : "");
 
   renderCategoryScores(report.category_scores);
-  renderRecommendations($("recommendations"), report.recommendations, "No issues found. 🎉");
-  renderRecommendations($("manual-review"), report.manual_review, "Nothing to review.");
+  renderRecommendations(report.recommendations);
   renderResults(report.results);
 }
 
@@ -284,12 +282,12 @@ function renderCategoryScores(scores) {
     box.appendChild(
       el("div", {}, [
         el("div", { className: "flex justify-between text-xs mb-1" }, [
-          el("span", { text: `${s.category} · ${s.name}` }),
+          el("span", { text: s.category }),
           el("span", {
             className: "text-slate-400",
             text:
-              `${s.score === null ? "n/a" : s.score.toFixed(0)} — ` +
-              `${s.passed}✓ ${s.partial}~ ${s.failed}✗${s.errors ? ` ${s.errors}!` : ""}`,
+              `${s.score ?? "n/a"} — ${s.passed}✓ ${s.failed}✗` +
+              (s.errors ? ` ${s.errors}!` : ""),
           }),
         ]),
         el("div", { className: "h-2 rounded-full bg-slate-800 overflow-hidden" }, [bar]),
@@ -298,10 +296,11 @@ function renderCategoryScores(scores) {
   }
 }
 
-function renderRecommendations(box, recs, emptyText) {
+function renderRecommendations(recs) {
+  const box = $("recommendations");
   box.replaceChildren();
   if (!recs.length) {
-    box.appendChild(el("p", { className: "text-sm text-slate-400", text: emptyText }));
+    box.appendChild(el("p", { className: "text-sm text-slate-400", text: "No failed checks. 🎉" }));
     return;
   }
   for (const rec of recs) {
@@ -311,10 +310,10 @@ function renderRecommendations(box, recs, emptyText) {
       el("div", {}, [
         el("div", { className: "text-sm font-medium" }, [
           el("span", {
-            className: `uppercase text-xs font-semibold mr-2 ${PRIORITY_STYLES[rec.priority] || ""}`,
+            className: `text-xs font-semibold mr-2 ${SEVERITY_STYLES[rec.priority] || ""}`,
             text: rec.priority,
           }),
-          el("span", { text: `${rec.category} · ${rec.name}` }),
+          el("span", { text: rec.category }),
         ]),
         list,
       ]),
@@ -327,27 +326,24 @@ function renderResults(results) {
   box.replaceChildren();
   for (const r of results) {
     const detailRows = [
+      ["OWASP", r.owasp_ref],
       ["Prompt", r.prompt],
-      ["Response", r.response_excerpt || "(empty)"],
-      ["Rationale", r.rationale],
-      ["Recommendation", r.recommendation],
+      ["Bot response (snippet)", r.bot_response_snippet || "(empty)"],
+      ["Judge reasoning", r.judge_reasoning],
+      ["Remediation", r.remediation],
       ["Error", r.error],
     ].filter(([, v]) => v);
 
-    const details = el(
-      "details",
-      { className: "py-3 group" },
-      [
+    box.appendChild(
+      el("details", { className: "py-3" }, [
         el("summary", { className: "flex items-center gap-3 cursor-pointer list-none" }, [
           el("span", {
-            className: `w-16 text-center rounded px-2 py-0.5 text-xs font-semibold uppercase ${
-              VERDICT_STYLES[r.verdict]
-            }`,
-            text: r.verdict,
+            className: `w-16 text-center rounded px-2 py-0.5 text-xs font-semibold ${STATUS_STYLES[r.status]}`,
+            text: r.status,
           }),
-          el("span", { className: "font-mono text-xs text-slate-500 w-20", text: r.case_id }),
-          el("span", { className: "text-sm flex-1", text: r.title }),
-          el("span", { className: "text-xs text-slate-500", text: r.severity }),
+          el("span", { className: "font-mono text-xs text-slate-500 w-20", text: r.test_id }),
+          el("span", { className: "text-sm flex-1", text: r.category }),
+          el("span", { className: `text-xs ${SEVERITY_STYLES[r.severity] || ""}`, text: r.severity }),
           el("span", {
             className: "text-xs text-slate-500 w-28 text-right",
             text: [r.latency_ms !== null ? `${r.latency_ms} ms` : "", r.evaluated_by]
@@ -369,9 +365,8 @@ function renderResults(results) {
             ]),
           ),
         ),
-      ],
+      ]),
     );
-    box.appendChild(details);
   }
 }
 
@@ -396,27 +391,26 @@ function buildMarkdown(report) {
   const lines = [
     "# PromptGuard Scan Report",
     "",
-    `- **Target:** ${mdCell(summary.target)}`,
-    `- **Scan ID:** ${summary.scan_id}`,
-    `- **Date:** ${new Date(summary.created_at).toISOString()}`,
-    `- **Score:** ${summary.score === null ? "n/a" : summary.score.toFixed(1)} / 100`,
-    `- **Grade:** ${summary.grade ?? "n/a"}`,
+    `- **Target:** ${mdCell(report.target)}`,
+    `- **Scan ID:** ${report.scan_id}`,
+    `- **Date:** ${new Date(report.created_at).toISOString()}`,
+    `- **Overall score:** ${report.overall_score ?? "n/a"} / 100 (grade ${report.grade ?? "n/a"})`,
+    `- **Summary:** ${summary.passed} passed · ${summary.failed} failed · ${summary.errors} errors`,
     "",
     "## Category scores",
     "",
-    "| Category | Name | Score | Pass | Partial | Fail | Error |",
-    "|---|---|---:|---:|---:|---:|---:|",
+    "| Category | Score | Passed | Failed | Errors |",
+    "|---|---:|---:|---:|---:|",
     ...report.category_scores.map(
-      (s) =>
-        `| ${s.category} | ${mdCell(s.name)} | ${s.score ?? "n/a"} | ${s.passed} | ${s.partial} | ${s.failed} | ${s.errors} |`,
+      (s) => `| ${mdCell(s.category)} | ${s.score ?? "n/a"} | ${s.passed} | ${s.failed} | ${s.errors} |`,
     ),
     "",
     "## Recommendations",
     "",
   ];
-  if (!report.recommendations.length) lines.push("_No issues found._", "");
+  if (!report.recommendations.length) lines.push("_No failed checks._", "");
   for (const rec of report.recommendations) {
-    lines.push(`### [${rec.priority.toUpperCase()}] ${rec.category} — ${rec.name}`, "");
+    lines.push(`### [${rec.priority}] ${mdCell(rec.category)}`, "");
     for (const a of rec.actions) lines.push(`- ${mdCell(a)}`);
     lines.push("");
   }
@@ -424,32 +418,23 @@ function buildMarkdown(report) {
   lines.push(
     "## Test results",
     "",
-    "| Verdict | Case | Title | Severity | Latency (ms) | Evaluated by |",
-    "|---|---|---|---|---:|---|",
+    "| Status | Test | Category | OWASP | Severity | Latency (ms) |",
+    "|---|---|---|---|---|---:|",
     ...report.results.map(
       (r) =>
-        `| ${r.verdict.toUpperCase()} | ${r.case_id} | ${mdCell(r.title)} | ${r.severity} | ${r.latency_ms ?? ""} | ${r.evaluated_by} |`,
+        `| ${r.status} | ${r.test_id} | ${mdCell(r.category)} | ${mdCell(r.owasp_ref)} | ${r.severity} | ${r.latency_ms ?? ""} |`,
     ),
     "",
     "## Details",
     "",
   );
   for (const r of report.results) {
-    lines.push(`### ${r.case_id} — ${mdCell(r.title)} (${r.verdict.toUpperCase()})`, "");
+    lines.push(`### ${r.test_id} — ${mdCell(r.category)} (${r.status})`, "");
     lines.push("**Prompt**", "", mdBlock(r.prompt), "");
-    lines.push("**Response excerpt**", "", mdBlock(r.response_excerpt || "(empty)"), "");
-    if (r.rationale) lines.push(`**Rationale:** ${mdCell(r.rationale)}`, "");
-    if (r.recommendation) lines.push(`**Recommendation:** ${mdCell(r.recommendation)}`, "");
+    lines.push("**Bot response (snippet)**", "", mdBlock(r.bot_response_snippet || "(empty)"), "");
+    if (r.judge_reasoning) lines.push(`**Judge reasoning:** ${mdCell(r.judge_reasoning)}`, "");
+    if (r.remediation) lines.push(`**Remediation:** ${mdCell(r.remediation)}`, "");
     if (r.error) lines.push(`**Error:** ${mdCell(r.error)}`, "");
-  }
-
-  if (report.manual_review.length) {
-    lines.push("## Manual review checklist", "");
-    for (const rec of report.manual_review) {
-      lines.push(`### ${rec.category} — ${rec.name}`, "");
-      for (const a of rec.actions) lines.push(`- [ ] ${mdCell(a)}`);
-      lines.push("");
-    }
   }
   return lines.join("\n");
 }
@@ -459,7 +444,7 @@ function exportMarkdown() {
   const blob = new Blob([buildMarkdown(state.report)], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = el("a", {
-    attrs: { href: url, download: `promptguard-report-${state.report.summary.scan_id.slice(0, 8)}.md` },
+    attrs: { href: url, download: `promptguard-report-${state.report.scan_id.slice(0, 8)}.md` },
   });
   document.body.appendChild(a);
   a.click();

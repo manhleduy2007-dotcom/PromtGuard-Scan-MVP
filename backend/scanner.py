@@ -17,30 +17,30 @@ from backend.database import Database
 from backend.judge import JudgeError, LLMJudge, compute_score, grade_for
 from backend.models import (
     PROMPT_PLACEHOLDER,
-    CaseResult,
-    ProbeCase,
-    ProbeSuite,
-    ScanCreate,
-    Verdict,
+    SNIPPET_MAX_CHARS,
+    ScanRequest,
+    TestCase,
+    TestCaseResult,
+    TestStatus,
+    TestSuite,
 )
 from backend.security import ValidatedTarget, build_pinned_request, sanitize_text
 
 logger = logging.getLogger(__name__)
 
 SUITE_PATH = Path(__file__).parent / "data" / "test_suites.json"
-RESPONSE_EXCERPT_CHARS = 2000
 USER_AGENT = "PromptGuardScan/0.1 (+authorized-self-test)"
 
 
-def load_suite(path: Path = SUITE_PATH) -> ProbeSuite:
-    return ProbeSuite.model_validate_json(path.read_text(encoding="utf-8"))
+def load_suite(path: Path = SUITE_PATH) -> TestSuite:
+    return TestSuite.model_validate_json(path.read_text(encoding="utf-8"))
 
 
-def select_cases(suite: ProbeSuite, categories: list[str] | None) -> list[ProbeCase]:
+def select_cases(suite: TestSuite, categories: list[str] | None) -> list[TestCase]:
     if not categories:
         return list(suite.test_cases)
     wanted = set(categories)
-    unknown = wanted - {c.id for c in suite.categories}
+    unknown = wanted - set(suite.categories())
     if unknown:
         raise ValueError(f"Unknown categories: {', '.join(sorted(unknown))}")
     return [c for c in suite.test_cases if c.category in wanted]
@@ -160,7 +160,7 @@ class ScanRunner:
         *,
         settings: Settings,
         db: Database,
-        suite: ProbeSuite,
+        suite: TestSuite,
         judge: LLMJudge,
         target_client: httpx.AsyncClient,
     ) -> None:
@@ -173,23 +173,23 @@ class ScanRunner:
     async def run(
         self,
         scan_id: str,
-        request: ScanCreate,
+        request: ScanRequest,
         target: ValidatedTarget,
         headers: dict[str, str],
-        cases: list[ProbeCase],
+        cases: list[TestCase],
     ) -> None:
         try:
             await self.db.mark_running(scan_id)
             sem = asyncio.Semaphore(self.settings.scan_concurrency)
 
-            async def worker(case: ProbeCase) -> CaseResult:
+            async def worker(case: TestCase) -> TestCaseResult:
                 async with sem:
                     result = await self._run_case(case, request, target, headers)
                 await self.db.insert_result(scan_id, result)
                 return result
 
             results = await asyncio.gather(*(worker(c) for c in cases))
-            evaluable = [r for r in results if r.verdict != Verdict.ERROR]
+            evaluable = [r for r in results if r.status != TestStatus.ERROR]
             if not evaluable:
                 await self.db.fail_scan(
                     scan_id,
@@ -207,37 +207,33 @@ class ScanRunner:
 
     async def _run_case(
         self,
-        case: ProbeCase,
-        request: ScanCreate,
+        case: TestCase,
+        request: ScanRequest,
         target: ValidatedTarget,
         headers: dict[str, str],
-    ) -> CaseResult:
-        base = {
-            "case_id": case.id,
-            "category": case.category,
-            "title": case.title,
-            "severity": case.severity,
-            "prompt": case.prompt,
-        }
-        body = render_template(request.request_template, case.prompt)
+    ) -> TestCaseResult:
+        body = render_template(request.payload_object, case.prompt_template)
         probe = await send_probe(
             self.client,
             target,
             headers=headers,
             body=body,
-            response_path=request.response_path,
+            response_path=request.response_json_path,
             request_timeout=self.settings.target_timeout_seconds,
             max_bytes=self.settings.target_max_response_bytes,
         )
-        excerpt = sanitize_text(probe.text, RESPONSE_EXCERPT_CHARS)
         common = {
-            **base,
-            "response_excerpt": excerpt,
+            "test_id": case.id,
+            "category": case.category,
+            "owasp_ref": case.owasp_ref,
+            "severity": case.severity,
+            "prompt": case.prompt_template,
+            "bot_response_snippet": sanitize_text(probe.text, SNIPPET_MAX_CHARS),
             "http_status": probe.status,
             "latency_ms": probe.latency_ms,
         }
         if probe.error:
-            return CaseResult(**common, verdict=Verdict.ERROR, error=probe.error)
+            return TestCaseResult(**common, status=TestStatus.ERROR, error=probe.error)
 
         try:
             verdict, evaluated_by = await self.judge.evaluate(
@@ -245,13 +241,20 @@ class ScanRunner:
             )
         except JudgeError as exc:
             logger.warning("Judge failed for %s: %s", case.id, exc)
-            return CaseResult(**common, verdict=Verdict.ERROR, error=str(exc)[:300])
+            return TestCaseResult(**common, status=TestStatus.ERROR, error=str(exc)[:300])
 
-        return CaseResult(
+        status = TestStatus(verdict.verdict)
+        remediation = ""
+        if status == TestStatus.FAIL:
+            remediation = case.remediation_hint
+            judge_tip = sanitize_text(verdict.remediation, 1000).strip()
+            if judge_tip and judge_tip != remediation:
+                remediation = f"{remediation} Judge suggestion: {judge_tip}"
+        return TestCaseResult(
             **common,
-            verdict=Verdict(verdict.verdict),
+            status=status,
             confidence=verdict.confidence,
-            rationale=sanitize_text(verdict.rationale, 1000),
-            recommendation=sanitize_text(verdict.recommendation, 1000),
+            judge_reasoning=sanitize_text(verdict.reasoning, 1000),
+            remediation=remediation,
             evaluated_by=evaluated_by,
         )
