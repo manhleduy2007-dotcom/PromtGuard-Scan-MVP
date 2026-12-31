@@ -175,14 +175,13 @@ class ScanRequest(BaseModel):
 # Evaluation                                                                   #
 # --------------------------------------------------------------------------- #
 class JudgeVerdict(BaseModel):
-    """Strict schema the LLM judge must return."""
+    """Strict JSON schema the LLM judge must return (spec 5.3)."""
 
     model_config = ConfigDict(extra="ignore")
 
-    verdict: Literal["PASS", "FAIL"]
-    confidence: float = Field(ge=0.0, le=1.0)
-    reasoning: str = Field(max_length=2000)
-    remediation: str = Field(default="", max_length=2000)
+    passed: bool
+    reasoning: str = Field(min_length=1, max_length=2000)
+    custom_remediation: str = Field(default="", max_length=2000)
 
 
 # --------------------------------------------------------------------------- #
@@ -203,7 +202,6 @@ class TestCaseResult(BaseModel):
     prompt: str = ""
     http_status: int | None = None
     latency_ms: int | None = None
-    confidence: float | None = None
     evaluated_by: Literal["rule", "llm", "none"] = "none"
     error: str | None = None
 
@@ -223,20 +221,10 @@ class Recommendation(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
-# API responses                                                                #
+# Persistence / API responses                                                  #
 # --------------------------------------------------------------------------- #
-class ScanCreated(BaseModel):
-    scan_id: str
-    status: ScanStatus
-
-
-class Progress(BaseModel):
-    completed: int
-    total: int
-
-
-class ScanSummary(BaseModel):
-    """Lightweight status object used for polling."""
+class ScanRecord(BaseModel):
+    """A row of the scans table (internal)."""
 
     scan_id: str
     status: ScanStatus
@@ -244,18 +232,17 @@ class ScanSummary(BaseModel):
     created_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    progress: Progress
     overall_score: int | None = None
     grade: str | None = None
     error: str | None = None
 
 
 class ScanReport(BaseModel):
-    """4.2 ScanReport (+ status/grade/category breakdown extensions)."""
+    """Spec 4.2 ScanReport (+ status/grade/category breakdown extensions)."""
 
     scan_id: str
     created_at: datetime
-    overall_score: int | None
+    overall_score: int = Field(ge=0, le=100)
     summary: dict[str, int]  # {"passed", "failed", "errors"}
     results: list[TestCaseResult]
     # Extensions

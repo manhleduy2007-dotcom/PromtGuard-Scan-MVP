@@ -10,10 +10,10 @@ from typing import Any
 
 import aiosqlite
 
-from backend.models import Progress, ScanStatus, ScanSummary, TestCaseResult
+from backend.models import ScanRecord, ScanStatus, TestCaseResult
 
 # Bump when the schema changes. MVP policy: a mismatching DB is rebuilt.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -46,7 +46,6 @@ CREATE TABLE IF NOT EXISTS results (
     remediation          TEXT NOT NULL DEFAULT '',
     http_status          INTEGER,
     latency_ms           INTEGER,
-    confidence           REAL,
     evaluated_by         TEXT NOT NULL DEFAULT 'none',
     error                TEXT,
     UNIQUE (scan_id, test_id)
@@ -68,7 +67,6 @@ _RESULT_COLUMNS = (
     "remediation",
     "http_status",
     "latency_ms",
-    "confidence",
     "evaluated_by",
     "error",
 )
@@ -106,7 +104,8 @@ class Database:
             await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             # Scans interrupted by a restart can never finish: mark them failed.
             await conn.execute(
-                "UPDATE scans SET status = ?, error = ?, finished_at = ? WHERE status IN (?, ?)",
+                "UPDATE scans SET status = ?, overall_score = 0, error = ?, finished_at = ? "
+                "WHERE status IN (?, ?)",
                 (
                     ScanStatus.FAILED.value,
                     "Interrupted by server restart",
@@ -156,15 +155,16 @@ class Database:
 
     async def fail_scan(self, scan_id: str, error: str) -> None:
         await self._exec(
-            "UPDATE scans SET status = ?, error = ?, finished_at = ? WHERE id = ?",
+            "UPDATE scans SET status = ?, overall_score = 0, grade = NULL, error = ?, "
+            "finished_at = ? WHERE id = ?",
             (ScanStatus.FAILED.value, error[:500], _now(), scan_id),
         )
 
-    async def get_scan(self, scan_id: str) -> ScanSummary | None:
+    async def get_scan(self, scan_id: str) -> ScanRecord | None:
         async with self.connect() as conn:
             cur = await conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,))
             row = await cur.fetchone()
-        return _row_to_summary(row) if row else None
+        return _row_to_record(row) if row else None
 
     # ---- results ---------------------------------------------------------- #
     async def insert_result(self, scan_id: str, r: TestCaseResult) -> None:
@@ -202,15 +202,14 @@ def _parse_dt(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
-def _row_to_summary(row: aiosqlite.Row) -> ScanSummary:
-    return ScanSummary(
+def _row_to_record(row: aiosqlite.Row) -> ScanRecord:
+    return ScanRecord(
         scan_id=row["id"],
         status=ScanStatus(row["status"]),
         target=row["target"],
         created_at=datetime.fromisoformat(row["created_at"]),
         started_at=_parse_dt(row["started_at"]),
         finished_at=_parse_dt(row["finished_at"]),
-        progress=Progress(completed=row["completed"], total=row["total_cases"]),
         overall_score=row["overall_score"],
         grade=row["grade"],
         error=row["error"],

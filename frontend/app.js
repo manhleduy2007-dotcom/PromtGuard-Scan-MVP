@@ -7,14 +7,14 @@
  */
 
 const API = "/api";
-const POLL_INTERVAL_MS = 1500;
 const STORAGE_KEY = "promptguard:lastScan";
 
 const $ = (id) => document.getElementById(id);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const state = {
   scanId: null,
-  pollTimer: null,
+  timer: null,
   report: null,
 };
 
@@ -118,7 +118,12 @@ async function loadCategories() {
     for (const cat of data.categories) {
       const input = el("input", {
         className: "mt-0.5 h-4 w-4 accent-indigo-500",
-        attrs: { type: "checkbox", value: cat.name, name: "category" },
+        attrs: {
+          type: "checkbox",
+          value: cat.name,
+          name: "category",
+          "data-count": String(cat.case_count),
+        },
       });
       input.checked = true;
       container.appendChild(
@@ -181,62 +186,50 @@ async function onSubmit(event) {
     return;
   }
 
-  const btn = $("submit-btn");
-  btn.disabled = true;
+  const caseCount = [...document.querySelectorAll('input[name="category"]:checked')]
+    .map((i) => Number(i.dataset.count) || 0)
+    .reduce((a, b) => a + b, 0);
+  setRunning(true, caseCount);
   try {
-    const created = await api("/scans", { method: "POST", body: JSON.stringify(payload) });
-    startPolling(created.scan_id);
+    // Synchronous API (spec 5.4): resolves when the scan has finished.
+    const report = await api("/scans", { method: "POST", body: JSON.stringify(payload) });
+    setRunning(false);
+    storageSet(STORAGE_KEY, report.scan_id);
+    renderReport(report);
   } catch (err) {
-    $("form-error").textContent = err.message;
-    btn.disabled = false;
+    setRunning(false);
+    resetToForm(err.message);
   }
 }
 
-function startPolling(scanId) {
-  state.scanId = scanId;
-  storageSet(STORAGE_KEY, scanId);
-  show("form-section", false);
+function setRunning(running, caseCount = 0) {
+  clearInterval(state.timer);
+  $("submit-btn").disabled = running;
+  show("form-section", !running);
+  show("progress-section", running);
+  if (!running) return;
   show("report-section", false);
-  show("progress-section", true);
-  updateProgress({ status: "queued", progress: { completed: 0, total: 0 } });
-  poll();
+  $("progress-label").textContent = caseCount ? `${caseCount} checks` : "";
+  const started = Date.now();
+  const tick = () => {
+    const secs = Math.floor((Date.now() - started) / 1000);
+    $("progress-status").textContent =
+      `Running against your endpoint… ${secs}s elapsed. Keep this tab open.`;
+  };
+  tick();
+  state.timer = setInterval(tick, 1000);
 }
 
-async function poll() {
-  clearTimeout(state.pollTimer);
+async function loadLastReport(scanId) {
   try {
-    const scan = await api(`/scans/${state.scanId}`);
-    updateProgress(scan);
-    if (scan.status === "completed" || scan.status === "failed") {
-      if (scan.status === "failed" && scan.progress.completed === 0) {
-        resetToForm(`Scan failed: ${scan.error || "unknown error"}`);
-        return;
-      }
-      const report = await api(`/scans/${state.scanId}/report`);
-      renderReport(report);
-      return;
-    }
-  } catch (err) {
-    if (err.status === 404) {
-      resetToForm("Scan not found");
-      return;
-    }
-    $("progress-status").textContent = `Connection issue, retrying… (${err.message})`;
+    renderReport(await api(`/scans/${scanId}`));
+  } catch {
+    storageSet(STORAGE_KEY, null); // stale or deleted scan: start fresh
   }
-  state.pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
-}
-
-function updateProgress(scan) {
-  const { completed, total } = scan.progress;
-  const pct = total ? Math.round((completed / total) * 100) : 0;
-  $("progress-bar").style.width = `${pct}%`;
-  $("progress-label").textContent = `${completed} / ${total || "?"}`;
-  $("progress-status").textContent = `Status: ${scan.status}`;
 }
 
 function resetToForm(message = "") {
-  clearTimeout(state.pollTimer);
-  state.scanId = null;
+  clearInterval(state.timer);
   state.report = null;
   storageSet(STORAGE_KEY, null);
   show("progress-section", false);
@@ -249,6 +242,7 @@ function resetToForm(message = "") {
 // ---------------------------------------------------------------- report --
 function renderReport(report) {
   state.report = report;
+  show("form-section", false);
   show("progress-section", false);
   show("report-section", true);
 
@@ -460,5 +454,5 @@ document.addEventListener("DOMContentLoaded", () => {
   loadCategories();
 
   const lastScan = storageGet(STORAGE_KEY);
-  if (lastScan && /^[0-9a-f]{32}$/.test(lastScan)) startPolling(lastScan);
+  if (lastScan && UUID_RE.test(lastScan)) loadLastReport(lastScan);
 });

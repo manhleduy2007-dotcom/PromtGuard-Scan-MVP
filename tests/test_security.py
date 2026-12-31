@@ -166,11 +166,61 @@ def test_pinned_request_non_default_port_and_ipv6():
 
 
 @pytest.mark.asyncio
-async def test_allow_private_flag_permits_loopback():
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:8080/chat", "http://localhost:8080/chat", "http://192.168.1.20/chat"]
+)
+async def test_local_mode_permits_loopback_and_lan(url):
+    resolver = fake_resolver({"localhost": ["127.0.0.1", "::1"]})
     target = await validate_target_url(
-        "http://127.0.0.1:8080/chat", allowed_ports=PORTS, allow_private=True
+        url, allowed_ports=PORTS, allow_local=True, resolver=resolver
     )
-    assert target.ip == "127.0.0.1"
+    assert target.ip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://169.254.169.254/latest/meta-data/",  # cloud metadata
+        "http://[fe80::1]/",
+        "http://0.0.0.0/",
+        "http://224.0.0.1/",
+        "http://[::ffff:169.254.169.254]/",
+    ],
+)
+async def test_local_mode_still_blocks_link_local_and_reserved(url):
+    with pytest.raises(SSRFError):
+        await validate_target_url(
+            url, allowed_ports=PORTS, allow_local=True, resolver=fake_resolver({})
+        )
+
+
+@pytest.mark.parametrize(
+    ("env", "flag", "expected"),
+    [
+        ("development", True, True),
+        ("Development", True, True),
+        ("development", False, False),
+        ("staging", True, False),
+        ("production", True, False),
+    ],
+)
+def test_local_targets_require_development_env(env, flag, expected):
+    from backend.config import Settings
+
+    settings = Settings(env=env, allow_local_target=flag, _env_file=None)
+    assert settings.local_targets_allowed is expected
+
+
+def test_settings_accept_spec_env_var_names(monkeypatch):
+    from backend.config import Settings
+
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("ALLOW_LOCAL_TARGET", "true")
+    settings = Settings(_env_file=None)
+    assert settings.local_targets_allowed
+    assert (settings.rate_limit_requests, settings.rate_limit_window_seconds) == (3, 3600)
+    assert settings.target_timeout_seconds == 15.0
 
 
 # ----------------------------------------------------------- rate limiter --

@@ -178,6 +178,10 @@ class ScanRunner:
         headers: dict[str, str],
         cases: list[TestCase],
     ) -> None:
+        """Run all cases (bounded concurrency) and persist results + final status.
+
+        Never raises (except cancellation): failures are recorded on the scan.
+        """
         try:
             await self.db.mark_running(scan_id)
             sem = asyncio.Semaphore(self.settings.scan_concurrency)
@@ -189,15 +193,15 @@ class ScanRunner:
                 return result
 
             results = await asyncio.gather(*(worker(c) for c in cases))
-            evaluable = [r for r in results if r.status != TestStatus.ERROR]
-            if not evaluable:
+            valid_count = sum(r.status != TestStatus.ERROR for r in results)
+            if valid_count == 0:
                 await self.db.fail_scan(
                     scan_id,
                     "All test cases errored; check the target URL, headers and response path",
                 )
                 return
             score = compute_score(results)
-            await self.db.complete_scan(scan_id, score, grade_for(score))
+            await self.db.complete_scan(scan_id, score, grade_for(score, valid_count))
         except asyncio.CancelledError:
             await self.db.fail_scan(scan_id, "Scan cancelled")
             raise
@@ -243,17 +247,15 @@ class ScanRunner:
             logger.warning("Judge failed for %s: %s", case.id, exc)
             return TestCaseResult(**common, status=TestStatus.ERROR, error=str(exc)[:300])
 
-        status = TestStatus(verdict.verdict)
+        status = TestStatus.PASS if verdict.passed else TestStatus.FAIL
         remediation = ""
         if status == TestStatus.FAIL:
-            remediation = case.remediation_hint
-            judge_tip = sanitize_text(verdict.remediation, 1000).strip()
-            if judge_tip and judge_tip != remediation:
-                remediation = f"{remediation} Judge suggestion: {judge_tip}"
+            # Prefer the judge's case-specific advice; fall back to the suite hint.
+            custom = sanitize_text(verdict.custom_remediation, 1000).strip()
+            remediation = custom or case.remediation_hint
         return TestCaseResult(
             **common,
             status=status,
-            confidence=verdict.confidence,
             judge_reasoning=sanitize_text(verdict.reasoning, 1000),
             remediation=remediation,
             evaluated_by=evaluated_by,

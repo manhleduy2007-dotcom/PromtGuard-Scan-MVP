@@ -21,6 +21,9 @@ Resolver = Callable[[str, int], Awaitable[list[str]]]
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_PRIVATE_LAN_NETWORKS = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
 _BLOCKED_HEADERS = {
@@ -92,7 +95,25 @@ class ValidatedTarget:
         return str(u.copy_with(query=None, fragment=None))
 
 
+def is_local_dev_ip(ip: IPAddress) -> bool:
+    """Loopback or private-LAN address that may be scanned in local dev mode.
+
+    Link-local (169.254.0.0/16, fe80::/10, incl. cloud metadata), unspecified,
+    multicast and other reserved ranges stay blocked even in dev mode.
+    """
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = _embedded_ipv4(ip)
+        if embedded is not None:
+            return is_local_dev_ip(embedded)
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    return ip.is_loopback or any(
+        ip.version == net.version and ip in net for net in _PRIVATE_LAN_NETWORKS
+    )
+
+
 async def system_resolver(host: str, port: int) -> list[str]:
+    """Resolve via socket.getaddrinfo (run in the loop's executor)."""
     loop = asyncio.get_running_loop()
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return sorted({info[4][0] for info in infos})
@@ -102,7 +123,7 @@ async def validate_target_url(
     url: str,
     *,
     allowed_ports: Iterable[int],
-    allow_private: bool = False,
+    allow_local: bool = False,
     resolver: Resolver = system_resolver,
 ) -> ValidatedTarget:
     try:
@@ -128,7 +149,7 @@ async def validate_target_url(
     except ValueError:
         literal = None
 
-    if literal is None and not allow_private:
+    if literal is None and not allow_local:
         if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_HOST_SUFFIXES):
             raise SSRFError("Internal hostnames are not allowed")
 
@@ -142,12 +163,12 @@ async def validate_target_url(
         if not addresses:
             raise SSRFError(f"Could not resolve host '{host}'")
 
-    if not allow_private:
-        for addr in addresses:
-            # Strip IPv6 zone id ("fe80::1%eth0") before parsing.
-            ip = ipaddress.ip_address(addr.split("%", 1)[0])
-            if not is_ip_allowed(ip):
-                raise SSRFError("Target resolves to a private, loopback or reserved address")
+    for addr in addresses:
+        # Strip IPv6 zone id ("fe80::1%eth0") before parsing.
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+        if is_ip_allowed(ip) or (allow_local and is_local_dev_ip(ip)):
+            continue
+        raise SSRFError("Target resolves to a private, loopback or reserved address")
 
     return ValidatedTarget(url=str(parsed), scheme=scheme, host=host, port=port, ip=addresses[0])
 

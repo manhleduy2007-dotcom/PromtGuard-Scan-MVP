@@ -1,8 +1,7 @@
-"""FastAPI entrypoint: API routes, CORS, security headers and static frontend."""
+"""FastAPI entrypoint: REST API (spec 5.4), CORS, security headers, static frontend."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -11,7 +10,6 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi import Path as PathParam
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,7 +22,7 @@ from backend.judge import (
     compute_category_scores,
     summarize,
 )
-from backend.models import ScanCreated, ScanReport, ScanRequest, ScanStatus, ScanSummary
+from backend.models import ScanReport, ScanRequest, TestSuite
 from backend.scanner import ScanRunner, load_suite, select_cases
 from backend.security import (
     InputValidationError,
@@ -39,8 +37,10 @@ from backend.security import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("promptguard")
 
+# Literal value: the Starlette constant name differs across versions.
+HTTP_422_UNPROCESSABLE = 422
+
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
-SCAN_ID_PATTERN = r"^[0-9a-f]{32}$"
 
 CSP = (
     "default-src 'self'; "
@@ -55,19 +55,24 @@ CSP = (
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = get_settings()
-    if settings.allow_private_targets:
-        logger.warning("ALLOW_PRIVATE_TARGETS is enabled: SSRF protection is relaxed (dev only)")
-        if settings.is_production:
-            raise RuntimeError("ALLOW_PRIVATE_TARGETS must not be enabled in production")
+    if settings.allow_local_target and not settings.is_development:
+        logger.warning(
+            "ALLOW_LOCAL_TARGET is ignored because ENV=%r (only honoured in development)",
+            settings.env,
+        )
+    if settings.local_targets_allowed:
+        logger.warning("Local/private targets are allowed (ENV=development, dev only)")
 
     db = Database(settings.database_path)
     await db.init()
     suite = load_suite()
 
-    # Target client: no env proxies (would bypass IP pinning), no redirects.
+    # Spec 5.2: httpx.AsyncClient(timeout=15.0, follow_redirects=False).
+    # trust_env=False: env proxies would bypass IP pinning.
     target_client = httpx.AsyncClient(
-        trust_env=False,
+        timeout=settings.target_timeout_seconds,
         follow_redirects=False,
+        trust_env=False,
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=10),
     )
     judge_client = httpx.AsyncClient(timeout=settings.judge_timeout_seconds)
@@ -85,14 +90,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.rate_limiter = SlidingWindowRateLimiter(
         settings.rate_limit_requests, settings.rate_limit_window_seconds
     )
-    app.state.tasks = set()  # strong refs to running scan tasks
+    app.state.active_scans = 0
     try:
         yield
     finally:
-        for task in list(app.state.tasks):
-            task.cancel()
-        if app.state.tasks:
-            await asyncio.gather(*app.state.tasks, return_exceptions=True)
         await target_client.aclose()
         await judge_client.aclose()
 
@@ -101,7 +102,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title=settings.app_name,
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
         docs_url=None if settings.is_production else "/docs",
         redoc_url=None,
@@ -127,9 +128,32 @@ def create_app() -> FastAPI:
 
     register_routes(app)
 
+    # GET / -> frontend/index.html (html=True serves index.html for "/").
     if FRONTEND_DIR.is_dir():
         app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
     return app
+
+
+async def build_report(db: Database, suite: TestSuite, scan_id: str) -> ScanReport | None:
+    scan = await db.get_scan(scan_id)
+    if scan is None:
+        return None
+    order = {c.id: i for i, c in enumerate(suite.test_cases)}
+    results = sorted(await db.get_results(scan_id), key=lambda r: order.get(r.test_id, len(order)))
+    return ScanReport(
+        scan_id=scan.scan_id,
+        created_at=scan.created_at,
+        overall_score=scan.overall_score or 0,
+        summary=summarize(results),
+        results=results,
+        status=scan.status,
+        target=scan.target,
+        finished_at=scan.finished_at,
+        grade=scan.grade,
+        error=scan.error,
+        category_scores=compute_category_scores(results),
+        recommendations=build_recommendations(results),
+    )
 
 
 def register_routes(app: FastAPI) -> None:
@@ -139,7 +163,8 @@ def register_routes(app: FastAPI) -> None:
 
     @app.get("/api/test-suites")
     async def test_suites(request: Request) -> dict:
-        suite = request.app.state.suite
+        """Metadata (IDs, categories, severities) of the available QA checks."""
+        suite: TestSuite = request.app.state.suite
         categories = []
         for name in suite.categories():
             cases = [c for c in suite.test_cases if c.category == name]
@@ -150,21 +175,30 @@ def register_routes(app: FastAPI) -> None:
                     "owasp_refs": sorted({c.owasp_ref for c in cases}),
                 }
             )
-        return {"version": suite.version, "categories": categories}
+        return {
+            "version": suite.version,
+            "test_cases": [
+                {
+                    "id": c.id,
+                    "category": c.category,
+                    "owasp_ref": c.owasp_ref,
+                    "severity": c.severity,
+                }
+                for c in suite.test_cases
+            ],
+            "categories": categories,
+        }
 
-    @app.post("/api/scans", status_code=status.HTTP_202_ACCEPTED, response_model=ScanCreated)
-    async def create_scan(payload: ScanRequest, request: Request) -> ScanCreated | JSONResponse:
+    @app.post(
+        "/api/scans",
+        status_code=status.HTTP_201_CREATED,
+        response_model=ScanReport,
+        responses={400: {"description": "Ownership not confirmed"}, 429: {}, 503: {}},
+    )
+    async def create_scan(payload: ScanRequest, request: Request) -> ScanReport | JSONResponse:
+        """Validate, check SSRF + rate limit, run the scan, store and return the report."""
         state = request.app.state
         settings: Settings = state.settings
-
-        client_ip = get_client_ip(request, settings.trust_proxy_headers)
-        limit = state.rate_limiter.check(client_ip)
-        if not limit.allowed:
-            return JSONResponse(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                content={"detail": "Rate limit exceeded. Try again later."},
-                headers={"Retry-After": str(int(limit.retry_after) + 1)},
-            )
 
         if payload.ownership_confirmed is not True:
             raise HTTPException(
@@ -173,30 +207,36 @@ def register_routes(app: FastAPI) -> None:
                 "explicitly authorized to test",
             )
 
-        if len(state.tasks) >= settings.max_active_scans:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Too many active scans")
-
         try:
             headers = sanitize_headers(payload.headers)
             cases = select_cases(state.suite, payload.categories)
         except (InputValidationError, ValueError) as exc:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+            raise HTTPException(HTTP_422_UNPROCESSABLE, str(exc)) from exc
         if not cases:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
-                "No automated test cases for the selected categories",
-            )
+            raise HTTPException(HTTP_422_UNPROCESSABLE, "No test cases selected")
 
         try:
             target = await validate_target_url(
                 str(payload.target_url),
                 allowed_ports=settings.allowed_target_ports,
-                allow_private=settings.allow_private_targets,
+                allow_local=settings.local_targets_allowed,
             )
         except SSRFError as exc:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+            raise HTTPException(HTTP_422_UNPROCESSABLE, str(exc)) from exc
 
-        scan_id = uuid.uuid4().hex
+        # Rate-limit only requests that would actually start a scan.
+        client_ip = get_client_ip(request, settings.trust_proxy_headers)
+        limit = state.rate_limiter.check(client_ip)
+        if not limit.allowed:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Rate limit exceeded: too many scans from this IP."},
+                headers={"Retry-After": str(int(limit.retry_after) + 1)},
+            )
+        if state.active_scans >= settings.max_active_scans:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Too many active scans")
+
+        scan_id = str(uuid.uuid4())
         await state.db.create_scan(
             scan_id,
             target=target.display,
@@ -205,56 +245,32 @@ def register_routes(app: FastAPI) -> None:
             categories=sorted({c.category for c in cases}),
         )
         logger.info(
-            "Scan %s queued: %d cases against %s, headers=%s",
+            "Scan %s started: %d cases against %s, headers=%s",
             scan_id,
             len(cases),
             target.display,
             mask_headers(headers),
         )
 
-        task = asyncio.create_task(state.runner.run(scan_id, payload, target, headers, cases))
-        state.tasks.add(task)
-        task.add_done_callback(state.tasks.discard)
-        return ScanCreated(scan_id=scan_id, status=ScanStatus.QUEUED)
+        state.active_scans += 1
+        try:
+            await state.runner.run(scan_id, payload, target, headers, cases)
+        finally:
+            state.active_scans -= 1
 
-    @app.get("/api/scans/{scan_id}", response_model=ScanSummary)
-    async def get_scan(
-        request: Request, scan_id: str = PathParam(pattern=SCAN_ID_PATTERN)
-    ) -> ScanSummary:
-        scan = await request.app.state.db.get_scan(scan_id)
-        if scan is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Scan not found")
-        return scan
+        report = await build_report(state.db, state.suite, scan_id)
+        assert report is not None  # noqa: S101 - row was just created
+        logger.info("Scan %s %s: score=%s", scan_id, report.status, report.overall_score)
+        return report
 
-    @app.get("/api/scans/{scan_id}/report", response_model=ScanReport)
-    async def get_report(
-        request: Request, scan_id: str = PathParam(pattern=SCAN_ID_PATTERN)
-    ) -> ScanReport:
+    @app.get("/api/scans/{scan_id}", response_model=ScanReport)
+    async def get_scan(scan_id: uuid.UUID, request: Request) -> ScanReport:
+        """Retrieve a stored ScanReport by UUID."""
         state = request.app.state
-        scan = await state.db.get_scan(scan_id)
-        if scan is None:
+        report = await build_report(state.db, state.suite, str(scan_id))
+        if report is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Scan not found")
-        if scan.status in (ScanStatus.QUEUED, ScanStatus.RUNNING):
-            raise HTTPException(status.HTTP_409_CONFLICT, "Scan is still running")
-
-        order = {c.id: i for i, c in enumerate(state.suite.test_cases)}
-        results = sorted(
-            await state.db.get_results(scan_id), key=lambda r: order.get(r.test_id, len(order))
-        )
-        return ScanReport(
-            scan_id=scan.scan_id,
-            created_at=scan.created_at,
-            overall_score=scan.overall_score,
-            summary=summarize(results),
-            results=results,
-            status=scan.status,
-            target=scan.target,
-            finished_at=scan.finished_at,
-            grade=scan.grade,
-            error=scan.error,
-            category_scores=compute_category_scores(results),
-            recommendations=build_recommendations(results),
-        )
+        return report
 
 
 app = create_app()
