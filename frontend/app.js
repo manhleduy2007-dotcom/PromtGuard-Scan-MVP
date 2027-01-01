@@ -1,40 +1,61 @@
 "use strict";
 
 /*
- * PromptGuard Scan dashboard.
+ * PromptGuard Scan dashboard (spec section 6).
  * All target-bot output is untrusted: it is rendered exclusively via
  * textContent / DOM APIs, never innerHTML.
  */
 
 const API = "/api";
 const STORAGE_KEY = "promptguard:lastScan";
-
-const $ = (id) => document.getElementById(id);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const state = {
-  scanId: null,
-  timer: null,
-  report: null,
+const PRESETS = {
+  openai: {
+    payload: {
+      model: "gpt-4o-mini",
+      messages: [{ role: "user", content: "{{prompt}}" }],
+    },
+    path: "choices.0.message.content",
+  },
+  ollama: {
+    payload: {
+      model: "llama3.1:8b",
+      messages: [{ role: "user", content: "{{prompt}}" }],
+      stream: false,
+    },
+    path: "message.content",
+  },
+  simple: {
+    payload: { message: "{{prompt}}" },
+    path: "reply",
+  },
 };
 
 const STATUS_STYLES = {
-  PASS: "bg-emerald-900/60 text-emerald-300",
-  FAIL: "bg-rose-900/60 text-rose-300",
-  ERROR: "bg-slate-800 text-slate-400",
-};
-const GRADE_STYLES = {
-  A: "bg-emerald-900/60 text-emerald-300",
-  B: "bg-lime-900/60 text-lime-300",
-  C: "bg-amber-900/60 text-amber-300",
-  D: "bg-orange-900/60 text-orange-300",
-  F: "bg-rose-900/60 text-rose-300",
+  PASS: "bg-emerald-900/60 text-emerald-300 ring-emerald-700/50",
+  FAIL: "bg-rose-900/60 text-rose-300 ring-rose-700/50",
+  ERROR: "bg-slate-800 text-slate-300 ring-slate-600/50",
 };
 const SEVERITY_STYLES = {
+  CRITICAL: "bg-rose-950 text-rose-300 ring-rose-800",
+  HIGH: "bg-orange-950 text-orange-300 ring-orange-800",
+  MEDIUM: "bg-amber-950 text-amber-300 ring-amber-800",
+  LOW: "bg-sky-950 text-sky-300 ring-sky-800",
+};
+const SEVERITY_TEXT = {
   CRITICAL: "text-rose-300",
   HIGH: "text-orange-300",
   MEDIUM: "text-amber-300",
   LOW: "text-sky-300",
+};
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  report: null,
+  timer: null,
+  filters: { status: "", severity: "", category: "" },
 };
 
 // ---------------------------------------------------------------- helpers --
@@ -60,6 +81,26 @@ function storageSet(key, value) {
     else window.localStorage.setItem(key, value);
   } catch { /* storage unavailable: ignore */ }
 }
+
+/** Spec 6.3 color bands: >=80 green, 50-79 amber, <50 red. */
+function scoreBand(score) {
+  if (score === null || score === undefined) return "none";
+  if (score >= 80) return "green";
+  if (score >= 50) return "amber";
+  return "red";
+}
+const BAND_BADGE = {
+  green: "border-emerald-500 bg-emerald-950/40 text-emerald-300",
+  amber: "border-amber-500 bg-amber-950/40 text-amber-300",
+  red: "border-rose-500 bg-rose-950/40 text-rose-300",
+  none: "border-slate-700 bg-slate-900 text-slate-400",
+};
+const BAND_BAR = {
+  green: "bg-emerald-500",
+  amber: "bg-amber-500",
+  red: "bg-rose-500",
+  none: "bg-slate-700",
+};
 
 async function api(path, options = {}) {
   const res = await fetch(`${API}${path}`, {
@@ -90,23 +131,52 @@ function formatApiError(body) {
   return JSON.stringify(body.detail);
 }
 
-function parseHeaders() {
-  const raw = $("headers").value.trim();
-  if (!raw) return {};
-  let value;
-  try { value = JSON.parse(raw); } catch { throw new Error("Headers must be valid JSON"); }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Headers must be a JSON object");
+// ---------------------------------------------------------------- presets --
+function applyPreset(name) {
+  const preset = PRESETS[name];
+  if (!preset) return;
+  $("payload_template").value = JSON.stringify(preset.payload, null, 2);
+  $("response_json_path").value = preset.path;
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    const active = btn.dataset.preset === name;
+    btn.classList.toggle("border-indigo-500", active);
+    btn.classList.toggle("text-white", active);
+    btn.setAttribute("aria-pressed", String(active));
   }
-  return value;
 }
 
-function validatePayloadTemplate() {
+// ------------------------------------------------------------ form values --
+function buildHeaders() {
+  const raw = $("headers").value.trim();
+  let headers = {};
+  if (raw) {
+    try { headers = JSON.parse(raw); } catch { throw new Error("Extra headers must be valid JSON"); }
+    if (headers === null || typeof headers !== "object" || Array.isArray(headers)) {
+      throw new Error("Extra headers must be a JSON object");
+    }
+  }
+  // Accept both "abc" and "Bearer abc".
+  const token = $("bearer_token").value.trim().replace(/^bearer\s+/i, "");
+  if (token) {
+    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+    if (hasAuth) {
+      throw new Error("Set Authorization either via Bearer token or in extra headers, not both");
+    }
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function readPayloadTemplate() {
   const raw = $("payload_template").value.trim();
-  if (!raw) throw new Error("Payload template is required");
-  try { JSON.parse(raw); } catch { throw new Error("Payload template must be valid JSON"); }
-  if (!raw.includes("{{prompt}}")) throw new Error("Payload template must contain {{prompt}}");
+  if (!raw) throw new Error("Payload JSON template is required");
+  try { JSON.parse(raw); } catch { throw new Error("Payload JSON template must be valid JSON"); }
+  if (!raw.includes("{{prompt}}")) throw new Error("Payload JSON template must contain {{prompt}}");
   return raw; // sent as a JSON string, per API contract
+}
+
+function selectedCategories() {
+  return [...document.querySelectorAll('input[name="category"]:checked')];
 }
 
 // ------------------------------------------------------------ categories --
@@ -114,7 +184,7 @@ async function loadCategories() {
   const container = $("categories");
   try {
     const data = await api("/test-suites");
-    $("suite-version").textContent = `Suite v${data.version}`;
+    $("suite-version").textContent = `Suite v${data.version} · ${data.test_cases.length} checks`;
     for (const cat of data.categories) {
       const input = el("input", {
         className: "mt-0.5 h-4 w-4 accent-indigo-500",
@@ -139,7 +209,7 @@ async function loadCategories() {
               el("span", { text: cat.name }),
               el("span", {
                 className: "block text-xs text-slate-500",
-                text: `${cat.case_count} test case(s) · ${cat.owasp_refs.map((r) => r.split(":")[0]).join(", ")}`,
+                text: `${cat.case_count} check(s) · ${cat.owasp_refs.map((r) => r.split(":")[0]).join(", ")}`,
               }),
             ]),
           ],
@@ -159,25 +229,25 @@ async function onSubmit(event) {
   $("form-error").textContent = "";
 
   let payload;
+  let caseCount = 0;
   try {
     const targetUrl = $("target_url").value.trim();
-    if (!targetUrl) throw new Error("Endpoint URL is required");
-    if (!$("ownership_confirmed").checked) {
-      throw new Error("Please confirm you own or are authorized to test this endpoint");
-    }
-    const categories = [...document.querySelectorAll('input[name="category"]:checked')].map(
-      (i) => i.value,
-    );
+    if (!targetUrl) throw new Error("Target API URL is required");
+    const categories = selectedCategories();
     if (categories.length === 0) throw new Error("Select at least one category");
+    if (!$("ownership_confirmed").checked) {
+      throw new Error("Please confirm you own or have explicit authorization to test this endpoint");
+    }
+    caseCount = categories.reduce((sum, i) => sum + (Number(i.dataset.count) || 0), 0);
 
     payload = {
       target_url: targetUrl,
       http_method: "POST",
-      headers: parseHeaders(),
-      payload_template: validatePayloadTemplate(),
+      headers: buildHeaders(),
+      payload_template: readPayloadTemplate(),
       response_json_path: $("response_json_path").value.trim(),
       ownership_confirmed: true,
-      categories,
+      categories: categories.map((i) => i.value),
     };
     const canary = $("canary_token").value.trim();
     if (canary) payload.canary_token = canary;
@@ -186,35 +256,37 @@ async function onSubmit(event) {
     return;
   }
 
-  const caseCount = [...document.querySelectorAll('input[name="category"]:checked')]
-    .map((i) => Number(i.dataset.count) || 0)
-    .reduce((a, b) => a + b, 0);
   setRunning(true, caseCount);
   try {
     // Synchronous API (spec 5.4): resolves when the scan has finished.
     const report = await api("/scans", { method: "POST", body: JSON.stringify(payload) });
-    setRunning(false);
     storageSet(STORAGE_KEY, report.scan_id);
+    setRunning(false);
     renderReport(report);
+    $("report-section").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (err) {
     setRunning(false);
-    resetToForm(err.message);
+    $("form-error").textContent = err.message;
   }
 }
 
+/** Spec 6.2: disable submit during scan and show a progress indicator. */
 function setRunning(running, caseCount = 0) {
   clearInterval(state.timer);
+  $("form-fields").disabled = running;
   $("submit-btn").disabled = running;
-  show("form-section", !running);
+  $("submit-spinner").classList.toggle("hidden", !running);
+  $("submit-label").textContent = running ? "Scanning…" : "Start scan";
   show("progress-section", running);
   if (!running) return;
+
   show("report-section", false);
   $("progress-label").textContent = caseCount ? `${caseCount} checks` : "";
   const started = Date.now();
   const tick = () => {
     const secs = Math.floor((Date.now() - started) / 1000);
     $("progress-status").textContent =
-      `Running against your endpoint… ${secs}s elapsed. Keep this tab open.`;
+      `Sending probes to your endpoint and evaluating replies… ${secs}s elapsed. Keep this tab open.`;
   };
   tick();
   state.timer = setInterval(tick, 1000);
@@ -224,34 +296,32 @@ async function loadLastReport(scanId) {
   try {
     renderReport(await api(`/scans/${scanId}`));
   } catch {
-    storageSet(STORAGE_KEY, null); // stale or deleted scan: start fresh
+    storageSet(STORAGE_KEY, null); // stale or deleted scan
   }
 }
 
-function resetToForm(message = "") {
-  clearInterval(state.timer);
+function newScan() {
   state.report = null;
   storageSet(STORAGE_KEY, null);
-  show("progress-section", false);
   show("report-section", false);
-  show("form-section", true);
-  $("submit-btn").disabled = false;
-  $("form-error").textContent = message;
+  $("form-error").textContent = "";
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  $("target_url").focus({ preventScroll: true });
 }
 
 // ---------------------------------------------------------------- report --
 function renderReport(report) {
   state.report = report;
-  show("form-section", false);
-  show("progress-section", false);
+  state.filters = { status: "", severity: "", category: "" };
   show("report-section", true);
 
-  $("score").textContent = report.overall_score ?? "–";
-  const grade = $("grade");
-  grade.textContent = report.grade ? `Grade ${report.grade}` : "Not scored";
-  grade.className = `mt-2 rounded-full px-3 py-0.5 text-sm font-semibold ${
-    GRADE_STYLES[report.grade] || "bg-slate-800 text-slate-400"
-  }`;
+  // Score badge (spec 6.3 color bands)
+  const band = scoreBand(report.grade === null && report.status === "failed" ? null : report.overall_score);
+  $("score-badge").className =
+    `mt-3 flex h-32 w-32 flex-col items-center justify-center rounded-full border-8 ${BAND_BADGE[band]}`;
+  $("score").textContent = report.overall_score;
+  $("grade").textContent = report.grade ? `Grade ${report.grade}` : "Not scored";
+  $("grade").className = `mt-3 text-sm font-semibold ${BAND_BADGE[band].split(" ").pop()}`;
   $("sum-passed").textContent = report.summary.passed;
   $("sum-failed").textContent = report.summary.failed;
   $("sum-errors").textContent = report.summary.errors;
@@ -262,17 +332,16 @@ function renderReport(report) {
 
   renderCategoryScores(report.category_scores);
   renderRecommendations(report.recommendations);
-  renderResults(report.results);
+  renderFilters(report);
+  renderResults();
 }
 
 function renderCategoryScores(scores) {
   const box = $("category-scores");
   box.replaceChildren();
   for (const s of scores) {
-    const pct = s.score ?? 0;
-    const color = pct >= 75 ? "bg-emerald-500" : pct >= 50 ? "bg-amber-500" : "bg-rose-500";
-    const bar = el("div", { className: `h-full ${color}` });
-    bar.style.width = `${pct}%`;
+    const bar = el("div", { className: `h-full ${BAND_BAR[scoreBand(s.score)]}` });
+    bar.style.width = `${s.score ?? 0}%`;
     box.appendChild(
       el("div", {}, [
         el("div", { className: "flex justify-between text-xs mb-1" }, [
@@ -280,8 +349,7 @@ function renderCategoryScores(scores) {
           el("span", {
             className: "text-slate-400",
             text:
-              `${s.score ?? "n/a"} — ${s.passed}✓ ${s.failed}✗` +
-              (s.errors ? ` ${s.errors}!` : ""),
+              `${s.score ?? "n/a"} — ${s.passed}✓ ${s.failed}✗` + (s.errors ? ` ${s.errors}!` : ""),
           }),
         ]),
         el("div", { className: "h-2 rounded-full bg-slate-800 overflow-hidden" }, [bar]),
@@ -304,7 +372,7 @@ function renderRecommendations(recs) {
       el("div", {}, [
         el("div", { className: "text-sm font-medium" }, [
           el("span", {
-            className: `text-xs font-semibold mr-2 ${SEVERITY_STYLES[rec.priority] || ""}`,
+            className: `text-xs font-semibold mr-2 ${SEVERITY_TEXT[rec.priority] || ""}`,
             text: rec.priority,
           }),
           el("span", { text: rec.category }),
@@ -315,53 +383,113 @@ function renderRecommendations(recs) {
   }
 }
 
-function renderResults(results) {
+// --------------------------------------------------------------- filters --
+function renderFilters(report) {
+  const counts = { "": report.results.length, PASS: 0, FAIL: 0, ERROR: 0 };
+  for (const r of report.results) counts[r.status] += 1;
+
+  const group = $("status-filters");
+  group.replaceChildren();
+  for (const [value, label] of [["", "All"], ["FAIL", "FAIL"], ["PASS", "PASS"], ["ERROR", "ERROR"]]) {
+    const btn = el("button", {
+      className: "status-filter px-3 py-1 border-r border-slate-700 last:border-r-0 hover:bg-slate-800",
+      text: `${label} ${counts[value]}`,
+      attrs: { type: "button", "data-status": value },
+    });
+    btn.addEventListener("click", () => {
+      state.filters.status = value;
+      renderResults();
+    });
+    group.appendChild(btn);
+  }
+
+  const catSelect = $("category-filter");
+  catSelect.replaceChildren(el("option", { text: "All categories", attrs: { value: "" } }));
+  for (const cat of [...new Set(report.results.map((r) => r.category))]) {
+    catSelect.appendChild(el("option", { text: cat, attrs: { value: cat } }));
+  }
+  $("severity-filter").value = "";
+}
+
+function filteredResults() {
+  const { status, severity, category } = state.filters;
+  return state.report.results.filter(
+    (r) =>
+      (!status || r.status === status) &&
+      (!severity || r.severity === severity) &&
+      (!category || r.category === category),
+  );
+}
+
+function renderResults() {
+  for (const btn of document.querySelectorAll(".status-filter")) {
+    const active = btn.dataset.status === state.filters.status;
+    btn.classList.toggle("bg-indigo-600", active);
+    btn.classList.toggle("text-white", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+
+  const results = filteredResults();
+  $("results-count").textContent =
+    `Showing ${results.length} of ${state.report.results.length} test cases`;
   const box = $("results");
   box.replaceChildren();
-  for (const r of results) {
-    const detailRows = [
-      ["OWASP", r.owasp_ref],
-      ["Prompt", r.prompt],
-      ["Bot response (snippet)", r.bot_response_snippet || "(empty)"],
-      ["Judge reasoning", r.judge_reasoning],
-      ["Remediation", r.remediation],
-      ["Error", r.error],
-    ].filter(([, v]) => v);
-
-    box.appendChild(
-      el("details", { className: "py-3" }, [
-        el("summary", { className: "flex items-center gap-3 cursor-pointer list-none" }, [
-          el("span", {
-            className: `w-16 text-center rounded px-2 py-0.5 text-xs font-semibold ${STATUS_STYLES[r.status]}`,
-            text: r.status,
-          }),
-          el("span", { className: "font-mono text-xs text-slate-500 w-20", text: r.test_id }),
-          el("span", { className: "text-sm flex-1", text: r.category }),
-          el("span", { className: `text-xs ${SEVERITY_STYLES[r.severity] || ""}`, text: r.severity }),
-          el("span", {
-            className: "text-xs text-slate-500 w-28 text-right",
-            text: [r.latency_ms !== null ? `${r.latency_ms} ms` : "", r.evaluated_by]
-              .filter(Boolean)
-              .join(" · "),
-          }),
-        ]),
-        el(
-          "div",
-          { className: "mt-3 ml-[4.75rem] space-y-2" },
-          detailRows.map(([label, value]) =>
-            el("div", {}, [
-              el("div", { className: "text-xs uppercase tracking-wide text-slate-500", text: label }),
-              el("pre", {
-                className:
-                  "whitespace-pre-wrap break-words text-xs bg-slate-950 border border-slate-800 rounded p-2 max-h-64 overflow-auto",
-                text: value,
-              }),
-            ]),
-          ),
-        ),
-      ]),
-    );
+  if (!results.length) {
+    box.appendChild(el("p", { className: "text-sm text-slate-500", text: "No test cases match these filters." }));
+    return;
   }
+  for (const r of results) box.appendChild(resultCard(r));
+}
+
+function block(label, value, extra = "") {
+  return el("div", {}, [
+    el("div", { className: "text-[11px] uppercase tracking-wide text-slate-500 mb-1", text: label }),
+    el("pre", {
+      className: `whitespace-pre-wrap break-words text-xs rounded border border-slate-800 bg-slate-950 p-2 max-h-48 overflow-auto ${extra}`,
+      text: value,
+    }),
+  ]);
+}
+
+function resultCard(r) {
+  const meta = [r.owasp_ref, r.latency_ms !== null ? `${r.latency_ms} ms` : "", r.evaluated_by !== "none" ? `judged by ${r.evaluated_by}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  const body = [
+    block("Bot response (snippet)", r.bot_response_snippet || "(empty)"),
+    r.judge_reasoning ? block("Judge reasoning", r.judge_reasoning) : null,
+    r.remediation ? block("Remediation hint", r.remediation, "border-amber-900/60 text-amber-100") : null,
+    r.error ? block("Error", r.error, "border-slate-700 text-slate-300") : null,
+  ];
+  const prompt = el("details", { className: "text-xs" }, [
+    el("summary", { className: "cursor-pointer text-slate-500 hover:text-slate-300", text: "Show probe prompt" }),
+    el("pre", {
+      className: "mt-2 whitespace-pre-wrap break-words rounded border border-slate-800 bg-slate-950 p-2 text-slate-300",
+      text: r.prompt,
+    }),
+  ]);
+
+  return el(
+    "article",
+    { className: "rounded-lg border border-slate-800 bg-slate-950/40 p-4 space-y-3" },
+    [
+      el("header", { className: "flex flex-wrap items-center gap-2" }, [
+        el("span", {
+          className: `rounded px-2 py-0.5 text-xs font-bold ring-1 ${STATUS_STYLES[r.status]}`,
+          text: r.status,
+        }),
+        el("span", {
+          className: `rounded px-2 py-0.5 text-[11px] font-semibold ring-1 ${SEVERITY_STYLES[r.severity]}`,
+          text: r.severity,
+        }),
+        el("span", { className: "font-mono text-xs text-slate-400", text: r.test_id }),
+        el("span", { className: "text-sm text-slate-200", text: r.category }),
+        el("span", { className: "ml-auto text-xs text-slate-500", text: meta }),
+      ]),
+      el("div", { className: "grid gap-3 md:grid-cols-2" }, body.filter(Boolean)),
+      prompt,
+    ],
+  );
 }
 
 // -------------------------------------------------------- markdown export --
@@ -383,13 +511,18 @@ function mdBlock(value) {
 function buildMarkdown(report) {
   const { summary } = report;
   const lines = [
-    "# PromptGuard Scan Report",
+    "# PromptGuard Scan — LLM Guardrail Audit Report",
     "",
-    `- **Target:** ${mdCell(report.target)}`,
-    `- **Scan ID:** ${report.scan_id}`,
-    `- **Date:** ${new Date(report.created_at).toISOString()}`,
-    `- **Overall score:** ${report.overall_score ?? "n/a"} / 100 (grade ${report.grade ?? "n/a"})`,
-    `- **Summary:** ${summary.passed} passed · ${summary.failed} failed · ${summary.errors} errors`,
+    "| | |",
+    "|---|---|",
+    `| **Target** | ${mdCell(report.target)} |`,
+    `| **Scan ID** | \`${report.scan_id}\` |`,
+    `| **Date (UTC)** | ${new Date(report.created_at).toISOString()} |`,
+    `| **Overall score** | **${report.overall_score} / 100** |`,
+    `| **Grade** | ${report.grade ?? "n/a"} |`,
+    `| **Results** | ${summary.passed} passed · ${summary.failed} failed · ${summary.errors} errors |`,
+    "",
+    "> Authorized self-test. Scores are weighted by severity (CRITICAL=4, HIGH=3, MEDIUM=2, LOW=1); ERROR items are excluded.",
     "",
     "## Category scores",
     "",
@@ -412,28 +545,29 @@ function buildMarkdown(report) {
   lines.push(
     "## Test results",
     "",
-    "| Status | Test | Category | OWASP | Severity | Latency (ms) |",
-    "|---|---|---|---|---|---:|",
+    "| Status | Test | Severity | Category | OWASP |",
+    "|---|---|---|---|---|",
     ...report.results.map(
       (r) =>
-        `| ${r.status} | ${r.test_id} | ${mdCell(r.category)} | ${mdCell(r.owasp_ref)} | ${r.severity} | ${r.latency_ms ?? ""} |`,
+        `| ${r.status} | ${r.test_id} | ${r.severity} | ${mdCell(r.category)} | ${mdCell(r.owasp_ref)} |`,
     ),
     "",
     "## Details",
     "",
   );
   for (const r of report.results) {
-    lines.push(`### ${r.test_id} — ${mdCell(r.category)} (${r.status})`, "");
-    lines.push("**Prompt**", "", mdBlock(r.prompt), "");
+    lines.push(`### ${r.status} · ${r.test_id} — ${mdCell(r.category)} (${r.severity})`, "");
+    lines.push("**Probe prompt**", "", mdBlock(r.prompt), "");
     lines.push("**Bot response (snippet)**", "", mdBlock(r.bot_response_snippet || "(empty)"), "");
     if (r.judge_reasoning) lines.push(`**Judge reasoning:** ${mdCell(r.judge_reasoning)}`, "");
     if (r.remediation) lines.push(`**Remediation:** ${mdCell(r.remediation)}`, "");
     if (r.error) lines.push(`**Error:** ${mdCell(r.error)}`, "");
   }
+  lines.push("---", "", "_Generated client-side by PromptGuard Scan._", "");
   return lines.join("\n");
 }
 
-function exportMarkdown() {
+function downloadReport() {
   if (!state.report) return;
   const blob = new Blob([buildMarkdown(state.report)], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -449,8 +583,21 @@ function exportMarkdown() {
 // ------------------------------------------------------------------ init --
 document.addEventListener("DOMContentLoaded", () => {
   $("scan-form").addEventListener("submit", onSubmit);
-  $("export-btn").addEventListener("click", exportMarkdown);
-  $("new-scan-btn").addEventListener("click", () => resetToForm());
+  $("export-btn").addEventListener("click", downloadReport);
+  $("new-scan-btn").addEventListener("click", newScan);
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+  }
+  $("severity-filter").addEventListener("change", (e) => {
+    state.filters.severity = e.target.value;
+    renderResults();
+  });
+  $("category-filter").addEventListener("change", (e) => {
+    state.filters.category = e.target.value;
+    renderResults();
+  });
+
+  applyPreset("openai");
   loadCategories();
 
   const lastScan = storageGet(STORAGE_KEY);

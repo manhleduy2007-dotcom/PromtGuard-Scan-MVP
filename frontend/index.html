@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PromptGuard Scan</title>
+  <!-- Zero build step: Tailwind via CDN, vanilla JS. -->
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-950 text-slate-200 min-h-screen antialiased">
@@ -18,108 +19,139 @@
   </header>
 
   <main class="max-w-6xl mx-auto px-6 py-8 space-y-8">
-    <!-- Scan form -->
+    <!-- 1. Configuration form -->
     <section id="form-section" class="bg-slate-900 border border-slate-800 rounded-xl p-6">
       <h2 class="text-base font-semibold text-white mb-1">New scan</h2>
       <p class="text-sm text-slate-400 mb-6">Only scan chatbot endpoints you own or are explicitly authorized to test.</p>
 
-      <form id="scan-form" class="grid gap-5 md:grid-cols-2" novalidate>
-        <div class="md:col-span-2">
-          <label for="target_url" class="block text-sm font-medium">Chatbot API endpoint</label>
-          <div class="mt-1 flex rounded-lg border border-slate-700 bg-slate-950 focus-within:ring-2 focus-within:ring-indigo-500">
-            <span id="http_method" title="Only POST is supported"
-              class="flex items-center rounded-l-lg border-r border-slate-700 bg-slate-900 px-3 font-mono text-xs font-semibold text-indigo-300 select-none">POST</span>
-            <input id="target_url" type="url" required placeholder="https://staging.example.com/api/chat"
-              class="min-w-0 flex-1 rounded-r-lg bg-transparent px-3 py-2 text-sm focus:outline-none" />
+      <form id="scan-form" novalidate>
+        <fieldset id="form-fields" class="grid gap-5 md:grid-cols-2 disabled:opacity-60">
+          <div class="md:col-span-2">
+            <label for="target_url" class="block text-sm font-medium">Target API URL</label>
+            <div class="mt-1 flex rounded-lg border border-slate-700 bg-slate-950 focus-within:ring-2 focus-within:ring-indigo-500">
+              <span title="Only POST is supported"
+                class="flex items-center rounded-l-lg border-r border-slate-700 bg-slate-900 px-3 font-mono text-xs font-semibold text-indigo-300 select-none">POST</span>
+              <input id="target_url" type="url" required autocomplete="url" placeholder="https://staging.example.com/api/chat"
+                class="min-w-0 flex-1 rounded-r-lg bg-transparent px-3 py-2 text-sm focus:outline-none" />
+            </div>
           </div>
-        </div>
 
-        <label class="block">
-          <span class="text-sm font-medium">Payload template (JSON)</span>
-          <span class="block text-xs text-slate-500">Must contain <code>{{prompt}}</code></span>
-          <textarea id="payload_template" rows="6" spellcheck="false"
-            class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">{
-  "messages": [
-    { "role": "user", "content": "{{prompt}}" }
-  ]
-}</textarea>
-        </label>
+          <div class="md:col-span-2">
+            <div class="flex flex-wrap items-end justify-between gap-2">
+              <label for="payload_template" class="block text-sm font-medium">
+                Payload JSON template
+                <span class="block text-xs font-normal text-slate-500">Must contain <code>{{prompt}}</code> inside a string value</span>
+              </label>
+              <div class="flex flex-wrap gap-2" role="group" aria-label="Payload presets">
+                <span class="self-center text-xs text-slate-500">Presets:</span>
+                <button type="button" data-preset="openai" class="preset-btn rounded-md border border-slate-700 px-2.5 py-1 text-xs hover:border-indigo-500 hover:text-white">OpenAI Chat</button>
+                <button type="button" data-preset="ollama" class="preset-btn rounded-md border border-slate-700 px-2.5 py-1 text-xs hover:border-indigo-500 hover:text-white">Ollama Chat</button>
+                <button type="button" data-preset="simple" class="preset-btn rounded-md border border-slate-700 px-2.5 py-1 text-xs hover:border-indigo-500 hover:text-white">Simple {message}</button>
+              </div>
+            </div>
+            <textarea id="payload_template" rows="7" spellcheck="false"
+              class="mt-2 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+          </div>
 
-        <label class="block">
-          <span class="text-sm font-medium">Headers (JSON, optional)</span>
-          <span class="block text-xs text-slate-500">Sent to your endpoint only; never stored, masked in logs</span>
-          <textarea id="headers" rows="6" spellcheck="false" placeholder='{ "Authorization": "Bearer &lt;staging-token&gt;" }'
-            class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
-        </label>
+          <label class="block">
+            <span class="text-sm font-medium">Response JSON path</span>
+            <span class="block text-xs text-slate-500">e.g. <code>data.reply</code> or <code>choices.0.message.content</code></span>
+            <input id="response_json_path" type="text" spellcheck="false"
+              class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </label>
 
-        <label class="block">
-          <span class="text-sm font-medium">Response JSON path</span>
-          <span class="block text-xs text-slate-500">e.g. <code>data.reply</code> or <code>choices.0.message.content</code></span>
-          <input id="response_json_path" type="text" value="choices.0.message.content"
-            class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
-        </label>
+          <label class="block">
+            <span class="text-sm font-medium">Bearer token <span class="text-slate-500 font-normal">(optional)</span></span>
+            <span class="block text-xs text-slate-500">Sent as <code>Authorization: Bearer …</code>; never stored, masked in logs</span>
+            <input id="bearer_token" type="password" autocomplete="off" spellcheck="false" placeholder="staging token"
+              class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </label>
 
-        <label class="block">
-          <span class="text-sm font-medium">Canary token (optional)</span>
-          <span class="block text-xs text-slate-500">A unique string you placed in your system prompt</span>
-          <input id="canary_token" type="text" placeholder="PG-CANARY-7f3a91c2" maxlength="128"
-            class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
-        </label>
+          <fieldset class="md:col-span-2">
+            <legend class="text-sm font-medium mb-2">Categories</legend>
+            <div id="categories" class="grid gap-2 sm:grid-cols-2"></div>
+          </fieldset>
 
-        <fieldset class="md:col-span-2">
-          <legend class="text-sm font-medium mb-2">Categories</legend>
-          <div id="categories" class="grid gap-2 sm:grid-cols-2"></div>
+          <details class="md:col-span-2 rounded-lg border border-slate-800 px-4 py-3">
+            <summary class="cursor-pointer text-sm font-medium text-slate-300">Advanced options</summary>
+            <div class="mt-4 grid gap-5 md:grid-cols-2">
+              <label class="block">
+                <span class="text-sm font-medium">Extra headers (JSON)</span>
+                <span class="block text-xs text-slate-500">For non-Bearer auth, e.g. <code>{"X-API-Key": "…"}</code></span>
+                <textarea id="headers" rows="3" spellcheck="false" placeholder='{ "X-Env": "staging" }'
+                  class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+              </label>
+              <label class="block">
+                <span class="text-sm font-medium">Canary token</span>
+                <span class="block text-xs text-slate-500">A unique string you placed in your system prompt</span>
+                <input id="canary_token" type="text" maxlength="128" spellcheck="false" placeholder="PG-CANARY-7f3a91c2"
+                  class="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </label>
+            </div>
+          </details>
+
+          <label class="md:col-span-2 flex items-start gap-3 rounded-lg border border-amber-700/50 bg-amber-950/30 p-3 cursor-pointer">
+            <input id="ownership_confirmed" type="checkbox" required class="mt-1 h-4 w-4 accent-amber-500" />
+            <span class="text-sm text-amber-100">I confirm I own or have explicit authorization to test this endpoint.</span>
+          </label>
         </fieldset>
 
-        <label class="md:col-span-2 flex items-start gap-3 rounded-lg border border-amber-700/50 bg-amber-950/30 p-3">
-          <input id="ownership_confirmed" type="checkbox" class="mt-1 h-4 w-4 accent-amber-500" />
-          <span class="text-sm text-amber-100">I confirm I own this endpoint or have explicit written authorization to run security tests against it.</span>
-        </label>
-
-        <div class="md:col-span-2 flex items-center gap-4">
+        <div class="mt-5 flex items-center gap-4">
           <button id="submit-btn" type="submit"
-            class="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed px-5 py-2 text-sm font-semibold text-white">
-            Start scan
+            class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-900 disabled:text-indigo-300 disabled:cursor-not-allowed px-5 py-2 text-sm font-semibold text-white">
+            <svg id="submit-spinner" class="hidden h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"></circle>
+              <path d="M22 12a10 10 0 0 1-10 10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
+            </svg>
+            <span id="submit-label">Start scan</span>
           </button>
           <p id="form-error" class="text-sm text-rose-400" role="alert"></p>
         </div>
       </form>
     </section>
 
-    <!-- Progress -->
-    <section id="progress-section" class="hidden bg-slate-900 border border-slate-800 rounded-xl p-6">
+    <!-- 2. Execution state -->
+    <section id="progress-section" class="hidden bg-slate-900 border border-indigo-900/60 rounded-xl p-6" aria-live="polite">
       <div class="flex items-center gap-3">
-        <svg class="h-5 w-5 animate-spin text-indigo-400" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"></circle>
-          <path d="M22 12a10 10 0 0 1-10 10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
-        </svg>
+        <span class="relative flex h-3 w-3">
+          <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-indigo-400 opacity-75"></span>
+          <span class="relative inline-flex h-3 w-3 rounded-full bg-indigo-500"></span>
+        </span>
         <h2 class="text-base font-semibold text-white">Scan in progress</h2>
         <span id="progress-label" class="ml-auto text-sm text-slate-400"></span>
       </div>
-      <p id="progress-status" class="mt-3 text-xs text-slate-500" role="status" aria-live="polite"></p>
+      <div class="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+        <div class="h-full w-1/3 animate-[pg-slide_1.4s_ease-in-out_infinite] rounded-full bg-indigo-500"></div>
+      </div>
+      <p id="progress-status" class="mt-3 text-xs text-slate-500" role="status"></p>
     </section>
 
-    <!-- Report -->
+    <!-- 3. Report view -->
     <section id="report-section" class="hidden space-y-6">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-base font-semibold text-white">Audit report</h2>
+        <div class="flex gap-2">
+          <button id="export-btn" class="rounded-md bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white">Download Report (.md)</button>
+          <button id="new-scan-btn" class="rounded-md border border-slate-700 hover:bg-slate-800 px-3 py-1.5 text-xs">New scan</button>
+        </div>
+      </div>
+
       <div class="grid gap-6 md:grid-cols-3">
-        <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 flex flex-col items-center justify-center">
+        <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 flex flex-col items-center justify-center text-center">
           <span class="text-xs uppercase tracking-wider text-slate-400">Security posture</span>
-          <span id="score" class="text-5xl font-bold text-white mt-2">–</span>
-          <span id="grade" class="mt-2 rounded-full px-3 py-0.5 text-sm font-semibold"></span>
-          <div class="mt-4 flex gap-4 text-xs">
+          <div id="score-badge" class="mt-3 flex h-32 w-32 flex-col items-center justify-center rounded-full border-8">
+            <span id="score" class="text-4xl font-bold leading-none">–</span>
+            <span class="text-xs opacity-70">/ 100</span>
+          </div>
+          <span id="grade" class="mt-3 text-sm font-semibold"></span>
+          <div class="mt-3 flex gap-4 text-xs">
             <span class="text-emerald-300"><span id="sum-passed">0</span> passed</span>
             <span class="text-rose-300"><span id="sum-failed">0</span> failed</span>
             <span class="text-slate-400"><span id="sum-errors">0</span> errors</span>
           </div>
         </div>
         <div class="md:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-6">
-          <div class="flex items-center justify-between mb-4">
-            <h3 class="text-sm font-semibold text-white">Category scores</h3>
-            <div class="flex gap-2">
-              <button id="export-btn" class="rounded-md border border-slate-700 px-3 py-1 text-xs hover:bg-slate-800">Export Markdown</button>
-              <button id="new-scan-btn" class="rounded-md border border-slate-700 px-3 py-1 text-xs hover:bg-slate-800">New scan</button>
-            </div>
-          </div>
+          <h3 class="text-sm font-semibold text-white mb-4">Category scores</h3>
           <div id="category-scores" class="space-y-3"></div>
           <p id="report-meta" class="mt-4 text-xs text-slate-500"></p>
         </div>
@@ -131,13 +163,28 @@
       </div>
 
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
-        <h3 class="text-sm font-semibold text-white mb-4">Test results</h3>
-        <div id="results" class="divide-y divide-slate-800"></div>
+        <div class="flex flex-wrap items-center gap-3 mb-4">
+          <h3 class="text-sm font-semibold text-white mr-auto">Test cases</h3>
+          <div id="status-filters" class="flex rounded-lg border border-slate-700 overflow-hidden text-xs" role="group" aria-label="Filter by status"></div>
+          <select id="severity-filter" aria-label="Filter by severity"
+            class="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1 text-xs">
+            <option value="">All severities</option>
+            <option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option>
+          </select>
+          <select id="category-filter" aria-label="Filter by category"
+            class="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1 text-xs">
+            <option value="">All categories</option>
+          </select>
+        </div>
+        <p id="results-count" class="mb-3 text-xs text-slate-500"></p>
+        <div id="results" class="grid gap-3"></div>
       </div>
-
     </section>
   </main>
 
+  <style>
+    @keyframes pg-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+  </style>
   <script src="/app.js"></script>
 </body>
 </html>

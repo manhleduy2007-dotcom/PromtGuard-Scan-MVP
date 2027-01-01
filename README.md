@@ -29,6 +29,17 @@ ALLOWED_TARGET_PORTS=[3000,5000,8080]
 
 In any other `ENV`, the flag is ignored and a warning is logged. Link-local addresses (`169.254.0.0/16`, including cloud metadata), `0.0.0.0` and multicast stay blocked even in dev mode.
 
+## Dashboard
+
+This is a dark-mode UI with zero build step: Tailwind is loaded from a CDN and the logic is vanilla JS, served at `/`.
+
+- **Configuration form:** target URL (POST only), a payload JSON template with 1-click presets (**OpenAI Chat**, **Ollama Chat**, **Simple {message}**) that also fill in the response path, the response JSON path, and an optional **Bearer token** (never stored). Extra headers and the canary token are under *Advanced options*. Scanning requires the ownership checkbox.
+- **Execution state:** the whole form and the submit button are disabled during a scan, and a progress indicator shows the number of checks and the elapsed time.
+- **Report view:** a large score badge colored by score (**≥ 80 green, 50–79 amber, < 50 red**), category bars, and recommendations. Test-case cards can be filtered by status (PASS/FAIL/ERROR), severity and category. Each card shows the severity tag, bot snippet, judge reasoning and remediation hint.
+- **Download Report (.md):** builds a clean Markdown audit report in the browser.
+
+Bot output is always rendered via `textContent`, never `innerHTML`.
+
 ## REST API
 
 | Method & path | Description |
