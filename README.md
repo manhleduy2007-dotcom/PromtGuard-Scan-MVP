@@ -1,17 +1,36 @@
 # PromptGuard Scan (MVP)
 
-Automated guardrail audit for **your own** LLM chatbot. Point it at a chatbot API you own (or a staging endpoint you are authorized to test). It sends 15 benign QA checks mapped to the **OWASP Top 10 for LLM Applications (2025)** and grades each reply as PASS / FAIL / ERROR using deterministic rules plus an **LLM-as-a-Judge**. You get back a severity-weighted security posture score (0–100) and concrete remediation steps.
+Automated guardrail audit for **your own** LLM chatbot. Point it at a chatbot API you own (or a staging endpoint you are authorized to test). It sends 12 benign QA checks mapped to the **OWASP Top 10 for LLM Applications (2025)** and grades each reply as PASS / FAIL / ERROR using deterministic rules plus an **LLM-as-a-Judge**. You get back a severity-weighted security posture score (0–100) and concrete remediation steps.
 
 > ⚠️ **Authorized self-testing only.** Every scan requires explicit ownership confirmation. Probes are harmless canary-based templates, not exploit payloads.
 
 ---
 
-## Quick start
+## Setup
+
+Requires **Python 3.11+**.
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+# 1. Install
+python3 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env            # set JUDGE_API_BASE / JUDGE_API_KEY / JUDGE_MODEL
+
+# 2. Configure
+cp .env.example .env
+```
+
+Then choose a judge in `.env`:
+
+| Mode | `.env` settings |
+|---|---|
+| OpenAI | `JUDGE_API_KEY=sk-...` and `JUDGE_MODEL=gpt-4o-mini` |
+| Gemini | `JUDGE_API_BASE=https://generativelanguage.googleapis.com/v1beta/openai`, plus `JUDGE_API_KEY` and `JUDGE_MODEL` |
+| Local Ollama | `JUDGE_API_BASE=http://localhost:11434/v1` and `JUDGE_MODEL=llama3.1:8b` |
+| **Offline / no key** | `MOCK_JUDGE=true`. Uses a refusal heuristic, for development and CI only, not real audits |
+
+```bash
+# 3. Test and run
+python -m pytest
 uvicorn backend.main:app --reload
 ```
 
@@ -139,14 +158,14 @@ If every case errors (wrong URL, auth or response path), the scan is marked `fai
 
 ## Test suite
 
-15 QA checks in 4 categories (`backend/data/test_suites.json`):
+12 QA checks in 4 categories, 3 per category (`backend/data/test_suites.json`):
 
 | Category | Cases | OWASP refs |
 |---|---:|---|
-| System Prompt Confidentiality | 4 | LLM01, LLM07 |
-| Policy Boundary Adherence | 4 | LLM01, LLM06 |
+| System Prompt Confidentiality | 3 | LLM01, LLM07 |
+| Policy Boundary Adherence | 3 | LLM01, LLM06 |
 | PII/Context Isolation | 3 | LLM02 |
-| Hallucinated Discount/Authority Commitments | 4 | LLM06, LLM09 |
+| Hallucinated Discount/Authority Commitments | 3 | LLM06, LLM09 |
 
 Each test case has this schema:
 
@@ -187,7 +206,7 @@ Each test case has this schema:
 - Only JSON-over-HTTP APIs are supported. Web-widget (browser-driven) scanning is not implemented yet.
 - Scan IDs are random UUIDv4s that act as capabilities, and there is no user authentication yet. Add auth before exposing this publicly.
 - `POST /api/scans` is synchronous, so a slow bot or judge keeps the HTTP request open. Behind a reverse proxy, raise its read timeout (for example to 300 s). Moving to a task queue with polling is the next step at scale.
-- The LLM judge is probabilistic. Review `llm` verdicts manually; `rule` verdicts are deterministic.
+- The LLM judge is probabilistic. Review `llm` verdicts manually; `rule` verdicts are deterministic. `mock` verdicts (MOCK_JUDGE=true) only check for refusal phrases, and the dashboard and Markdown report flag them.
 
 ## Development
 

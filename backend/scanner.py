@@ -14,7 +14,7 @@ import httpx
 
 from backend.config import Settings
 from backend.database import Database
-from backend.judge import JudgeError, LLMJudge, compute_score, grade_for
+from backend.judge import JudgeError, LLMJudge, MockJudge, compute_score, grade_for
 from backend.models import (
     PROMPT_PLACEHOLDER,
     SNIPPET_MAX_CHARS,
@@ -161,7 +161,7 @@ class ScanRunner:
         settings: Settings,
         db: Database,
         suite: TestSuite,
-        judge: LLMJudge,
+        judge: LLMJudge | MockJudge,
         target_client: httpx.AsyncClient,
     ) -> None:
         self.settings = settings

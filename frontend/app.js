@@ -330,6 +330,7 @@ function renderReport(report) {
     `${new Date(report.created_at).toLocaleString()}` +
     (report.error ? ` · ${report.error}` : "");
 
+  show("mock-banner", report.results.some((r) => r.evaluated_by === "mock"));
   renderCategoryScores(report.category_scores);
   renderRecommendations(report.recommendations);
   renderFilters(report);
@@ -523,6 +524,9 @@ function buildMarkdown(report) {
     `| **Results** | ${summary.passed} passed · ${summary.failed} failed · ${summary.errors} errors |`,
     "",
     "> Authorized self-test. Scores are weighted by severity (CRITICAL=4, HIGH=3, MEDIUM=2, LOW=1); ERROR items are excluded.",
+    ...(report.results.some((r) => r.evaluated_by === "mock")
+      ? ["> ⚠️ Generated with MOCK_JUDGE=true (offline heuristic). Not a real audit."]
+      : []),
     "",
     "## Category scores",
     "",

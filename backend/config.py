@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     trust_proxy_headers: bool = False
 
     # --- LLM judge (OpenAI-compatible) --------------------------------------
+    # MOCK_JUDGE=true: offline heuristic judge, no network calls (dev/testing only).
+    mock_judge: bool = False
     judge_api_base: str = "https://api.openai.com/v1"
     judge_api_key: SecretStr | None = None
     judge_model: str = "gpt-4o-mini"

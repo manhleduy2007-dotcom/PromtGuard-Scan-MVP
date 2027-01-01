@@ -7,6 +7,11 @@ requires-python = ">=3.11"
 pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    # Upstream Starlette deprecation for its TestClient transport; not our code.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
 
 [tool.ruff]
 line-length = 100

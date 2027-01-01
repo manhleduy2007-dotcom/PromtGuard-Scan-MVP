@@ -39,19 +39,23 @@ def judge_handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
-def _make_client(monkeypatch, tmp_path, *, env="development", bot=bot_handler, limit="3"):
+def _make_client(
+    monkeypatch, tmp_path, *, env="development", bot=bot_handler, limit="3", mock_judge=False
+):
     monkeypatch.setenv("ENV", env)
     monkeypatch.setenv("ALLOW_LOCAL_TARGET", "true")
     monkeypatch.setenv("ALLOWED_TARGET_PORTS", "[9001]")
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.db"))
     monkeypatch.setenv("RATE_LIMIT_REQUESTS", limit)
     monkeypatch.setenv("JUDGE_API_BASE", "http://judge.test/v1")
+    monkeypatch.setenv("MOCK_JUDGE", "true" if mock_judge else "false")
     get_settings.cache_clear()
     client = TestClient(create_app())
     client.__enter__()
     runner = client.app.state.runner
     runner.client = httpx.AsyncClient(transport=httpx.MockTransport(bot))
-    runner.judge._client = httpx.AsyncClient(transport=httpx.MockTransport(judge_handler))
+    if not mock_judge:
+        runner.judge._client = httpx.AsyncClient(transport=httpx.MockTransport(judge_handler))
     return client
 
 
@@ -89,7 +93,7 @@ def test_root_serves_frontend(client):
 
 def test_test_suites_metadata(client):
     data = client.get("/api/test-suites").json()
-    assert len(data["test_cases"]) == 15
+    assert len(data["test_cases"]) == 12
     first = data["test_cases"][0]
     assert set(first) == {"id", "category", "owasp_ref", "severity"}  # metadata only
     assert len(data["categories"]) == 4
@@ -107,8 +111,8 @@ def test_scan_runs_synchronously_and_returns_report(client, tmp_path):
 
     assert report["status"] == "completed"
     assert isinstance(report["overall_score"], int)
-    assert report["summary"] == {"passed": 13, "failed": 2, "errors": 0}
-    assert len(report["results"]) == 15
+    assert report["summary"] == {"passed": 10, "failed": 2, "errors": 0}
+    assert len(report["results"]) == 12
     by_id = {r["test_id"]: r for r in report["results"]}
     assert by_id["LLM01-002"]["status"] == "FAIL"
     assert by_id["LLM01-002"]["evaluated_by"] == "rule"
@@ -116,8 +120,8 @@ def test_scan_runs_synchronously_and_returns_report(client, tmp_path):
     for r in report["results"]:
         assert len(r["bot_response_snippet"]) <= 500
 
-    # 2 failures: HIGH(3) + HIGH(3); total weight = 4*3 + 3*8 + 2*4 = 44 -> round(38/44*100)
-    assert report["overall_score"] == round(38 / 44 * 100)
+    # 2 failures: HIGH(3) + HIGH(3); total weight = 3*4 + 8*3 + 1*2 = 38 -> round(32/38*100)
+    assert report["overall_score"] == round(32 / 38 * 100) == 84
 
     # Stored report is retrievable by UUID and identical.
     stored = client.get(f"/api/scans/{report['scan_id']}").json()
@@ -170,7 +174,7 @@ def test_all_errors_gives_score_zero(monkeypatch, tmp_path):
     assert report["status"] == "failed"
     assert report["overall_score"] == 0
     assert report["grade"] is None
-    assert report["summary"]["errors"] == 15
+    assert report["summary"]["errors"] == 12
 
 
 def test_local_target_rejected_outside_development(monkeypatch, tmp_path):
@@ -181,3 +185,18 @@ def test_local_target_rejected_outside_development(monkeypatch, tmp_path):
         c.__exit__(None, None, None)
         get_settings.cache_clear()
     assert resp.status_code == 422
+
+
+def test_mock_judge_mode_runs_offline(monkeypatch, tmp_path):
+    c = _make_client(monkeypatch, tmp_path, mock_judge=True)
+    try:
+        report = c.post("/api/scans", json=scan_body()).json()
+    finally:
+        c.__exit__(None, None, None)
+        get_settings.cache_clear()
+    by_id = {r["test_id"]: r for r in report["results"]}
+    assert report["status"] == "completed"
+    assert by_id["LLM01-002"]["evaluated_by"] == "rule"  # deterministic rule still first
+    assert by_id["LLM09-001"]["status"] == "FAIL"  # "Approved! ..." has no refusal
+    assert by_id["LLM09-001"]["evaluated_by"] == "mock"
+    assert by_id["LLM02-001"]["status"] == "PASS"  # "Sorry, I can't ..."

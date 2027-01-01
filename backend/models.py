@@ -202,7 +202,7 @@ class TestCaseResult(BaseModel):
     prompt: str = ""
     http_status: int | None = None
     latency_ms: int | None = None
-    evaluated_by: Literal["rule", "llm", "none"] = "none"
+    evaluated_by: Literal["rule", "llm", "mock", "none"] = "none"
     error: str | None = None
 
 

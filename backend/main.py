@@ -18,6 +18,7 @@ from backend.config import Settings, get_settings
 from backend.database import Database
 from backend.judge import (
     LLMJudge,
+    MockJudge,
     build_recommendations,
     compute_category_scores,
     summarize,
@@ -60,6 +61,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "ALLOW_LOCAL_TARGET is ignored because ENV=%r (only honoured in development)",
             settings.env,
         )
+    if settings.mock_judge:
+        logger.warning("MOCK_JUDGE is enabled: offline heuristic judge, not for real audits")
+    elif settings.judge_api_key is None and "api.openai.com" in settings.judge_api_base:
+        logger.warning(
+            "JUDGE_API_KEY is not set: LLM judge calls will fail (or set MOCK_JUDGE=true)"
+        )
     if settings.local_targets_allowed:
         logger.warning("Local/private targets are allowed (ENV=development, dev only)")
 
@@ -84,7 +91,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings=settings,
         db=db,
         suite=suite,
-        judge=LLMJudge(settings, judge_client),
+        judge=MockJudge() if settings.mock_judge else LLMJudge(settings, judge_client),
         target_client=target_client,
     )
     app.state.rate_limiter = SlidingWindowRateLimiter(
