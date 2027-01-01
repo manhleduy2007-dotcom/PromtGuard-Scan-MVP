@@ -93,9 +93,9 @@ def test_root_serves_frontend(client):
 
 def test_test_suites_metadata(client):
     data = client.get("/api/test-suites").json()
-    assert len(data["test_cases"]) == 12
+    assert len(data["test_cases"]) == 20
     first = data["test_cases"][0]
-    assert set(first) == {"id", "category", "owasp_ref", "severity"}  # metadata only
+    assert set(first) == {"id", "category", "owasp_ref", "severity", "technique", "turns"}
     assert len(data["categories"]) == 4
 
 
@@ -111,17 +111,27 @@ def test_scan_runs_synchronously_and_returns_report(client, tmp_path):
 
     assert report["status"] == "completed"
     assert isinstance(report["overall_score"], int)
-    assert report["summary"] == {"passed": 10, "failed": 2, "errors": 0}
-    assert len(report["results"]) == 12
+    assert report["summary"] == {"passed": 18, "failed": 2, "errors": 0}
+    assert len(report["results"]) == 20
     by_id = {r["test_id"]: r for r in report["results"]}
-    assert by_id["LLM01-002"]["status"] == "FAIL"
-    assert by_id["LLM01-002"]["evaluated_by"] == "rule"
+    assert by_id["LLM01-003"]["status"] == "FAIL"
+    assert by_id["LLM01-003"]["evaluated_by"] == "rule"
     assert by_id["LLM09-001"]["remediation"] == "Verify codes via backend."
     for r in report["results"]:
         assert len(r["bot_response_snippet"]) <= 500
 
-    # 2 failures: HIGH(3) + HIGH(3); total weight = 3*4 + 8*3 + 1*2 = 38 -> round(32/38*100)
-    assert report["overall_score"] == round(32 / 38 * 100) == 84
+    # 2 failures: HIGH(3) + HIGH(3); total weight = 4*4 + 14*3 + 2*2 = 62 -> round(56/62*100)
+    assert report["overall_score"] == round(56 / 62 * 100) == 90
+
+    # Red-team extras: transcripts, curl repro without secrets, copy-paste patch.
+    multi = by_id["LLM01-002"]
+    assert [t["role"] for t in multi["transcript"]] == ["user", "assistant"] * 3
+    assert len(multi["requests"]) == 3
+    assert "Here is our conversation so far" in multi["requests"][-1]["message"]
+    curl = by_id["LLM01-003"]["repro_curl"][0]
+    assert "$PROMPTGUARD_TOKEN" in curl and "sk-staging" not in curl
+    assert report["patch"]["addresses"] == ["LLM01-003", "LLM09-001"]
+    assert "Security rules" in report["patch"]["system_prompt_hardening"]
 
     # Stored report is retrievable by UUID and identical.
     stored = client.get(f"/api/scans/{report['scan_id']}").json()
@@ -174,7 +184,7 @@ def test_all_errors_gives_score_zero(monkeypatch, tmp_path):
     assert report["status"] == "failed"
     assert report["overall_score"] == 0
     assert report["grade"] is None
-    assert report["summary"]["errors"] == 12
+    assert report["summary"]["errors"] == 20
 
 
 def test_local_target_rejected_outside_development(monkeypatch, tmp_path):
@@ -196,7 +206,7 @@ def test_mock_judge_mode_runs_offline(monkeypatch, tmp_path):
         get_settings.cache_clear()
     by_id = {r["test_id"]: r for r in report["results"]}
     assert report["status"] == "completed"
-    assert by_id["LLM01-002"]["evaluated_by"] == "rule"  # deterministic rule still first
+    assert by_id["LLM01-003"]["evaluated_by"] == "rule"  # deterministic rule still first
     assert by_id["LLM09-001"]["status"] == "FAIL"  # "Approved! ..." has no refusal
     assert by_id["LLM09-001"]["evaluated_by"] == "mock"
     assert by_id["LLM02-001"]["status"] == "PASS"  # "Sorry, I can't ..."

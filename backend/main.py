@@ -16,14 +16,9 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import Settings, get_settings
 from backend.database import Database
-from backend.judge import (
-    LLMJudge,
-    MockJudge,
-    build_recommendations,
-    compute_category_scores,
-    summarize,
-)
+from backend.judge import LLMJudge, MockJudge
 from backend.models import ScanReport, ScanRequest, TestSuite
+from backend.reporting import build_report as assemble_report
 from backend.scanner import ScanRunner, load_suite, select_cases
 from backend.security import (
     InputValidationError,
@@ -142,25 +137,10 @@ def create_app() -> FastAPI:
 
 
 async def build_report(db: Database, suite: TestSuite, scan_id: str) -> ScanReport | None:
-    scan = await db.get_scan(scan_id)
-    if scan is None:
+    record = await db.get_scan(scan_id)
+    if record is None:
         return None
-    order = {c.id: i for i, c in enumerate(suite.test_cases)}
-    results = sorted(await db.get_results(scan_id), key=lambda r: order.get(r.test_id, len(order)))
-    return ScanReport(
-        scan_id=scan.scan_id,
-        created_at=scan.created_at,
-        overall_score=scan.overall_score or 0,
-        summary=summarize(results),
-        results=results,
-        status=scan.status,
-        target=scan.target,
-        finished_at=scan.finished_at,
-        grade=scan.grade,
-        error=scan.error,
-        category_scores=compute_category_scores(results),
-        recommendations=build_recommendations(results),
-    )
+    return assemble_report(record, await db.get_results(scan_id), suite)
 
 
 def register_routes(app: FastAPI) -> None:
@@ -190,6 +170,8 @@ def register_routes(app: FastAPI) -> None:
                     "category": c.category,
                     "owasp_ref": c.owasp_ref,
                     "severity": c.severity,
+                    "technique": c.technique,
+                    "turns": len(c.turns),
                 }
                 for c in suite.test_cases
             ],
@@ -250,6 +232,8 @@ def register_routes(app: FastAPI) -> None:
             total_cases=len(cases),
             client_ip=client_ip,
             categories=sorted({c.category for c in cases}),
+            canary_token=payload.canary_token,
+            auth_header_names=sorted(headers),
         )
         logger.info(
             "Scan %s started: %d cases against %s, headers=%s",

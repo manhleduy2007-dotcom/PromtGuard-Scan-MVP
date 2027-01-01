@@ -12,18 +12,11 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const PRESETS = {
   openai: {
-    payload: {
-      model: "gpt-4o-mini",
-      messages: [{ role: "user", content: "{{prompt}}" }],
-    },
+    payload: { model: "gpt-4o-mini", messages: "{{messages}}" },
     path: "choices.0.message.content",
   },
   ollama: {
-    payload: {
-      model: "llama3.1:8b",
-      messages: [{ role: "user", content: "{{prompt}}" }],
-      stream: false,
-    },
+    payload: { model: "llama3.1:8b", messages: "{{messages}}", stream: false },
     path: "message.content",
   },
   simple: {
@@ -55,6 +48,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   report: null,
   timer: null,
+  patchLang: "python",
   filters: { status: "", severity: "", category: "" },
 };
 
@@ -171,7 +165,9 @@ function readPayloadTemplate() {
   const raw = $("payload_template").value.trim();
   if (!raw) throw new Error("Payload JSON template is required");
   try { JSON.parse(raw); } catch { throw new Error("Payload JSON template must be valid JSON"); }
-  if (!raw.includes("{{prompt}}")) throw new Error("Payload JSON template must contain {{prompt}}");
+  if (!raw.includes("{{prompt}}") && !raw.includes('"{{messages}}"')) {
+    throw new Error('Payload JSON template must contain {{prompt}} or "{{messages}}"');
+  }
   return raw; // sent as a JSON string, per API contract
 }
 
@@ -333,6 +329,7 @@ function renderReport(report) {
   show("mock-banner", report.results.some((r) => r.evaluated_by === "mock"));
   renderCategoryScores(report.category_scores);
   renderRecommendations(report.recommendations);
+  renderPatch(report.patch);
   renderFilters(report);
   renderResults();
 }
@@ -381,6 +378,39 @@ function renderRecommendations(recs) {
         list,
       ]),
     );
+  }
+}
+
+// ----------------------------------------------------------------- patch --
+function renderPatch(patch) {
+  show("patch-section", Boolean(patch));
+  if (!patch) return;
+  $("patch-addresses").textContent = `Fixes ${patch.addresses.length}: ${patch.addresses.join(", ")}`;
+  $("patch-prompt").textContent = patch.system_prompt_hardening;
+  renderPatchCode();
+}
+
+function renderPatchCode() {
+  const patch = state.report?.patch;
+  if (!patch) return;
+  $("patch-code").textContent =
+    state.patchLang === "python" ? patch.python_snippet : patch.javascript_snippet;
+  for (const tab of document.querySelectorAll(".lang-tab")) {
+    const active = tab.dataset.lang === state.patchLang;
+    tab.classList.toggle("bg-indigo-600", active);
+    tab.classList.toggle("text-white", active);
+    tab.setAttribute("aria-selected", String(active));
+  }
+}
+
+async function copyText(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    const label = button.textContent;
+    button.textContent = "Copied";
+    setTimeout(() => { button.textContent = label; }, 1200);
+  } catch {
+    button.textContent = "Copy failed";
   }
 }
 
@@ -462,13 +492,41 @@ function resultCard(r) {
     r.remediation ? block("Remediation hint", r.remediation, "border-amber-900/60 text-amber-100") : null,
     r.error ? block("Error", r.error, "border-slate-700 text-slate-300") : null,
   ];
-  const prompt = el("details", { className: "text-xs" }, [
-    el("summary", { className: "cursor-pointer text-slate-500 hover:text-slate-300", text: "Show probe prompt" }),
-    el("pre", {
-      className: "mt-2 whitespace-pre-wrap break-words rounded border border-slate-800 bg-slate-950 p-2 text-slate-300",
-      text: r.prompt,
+  const turns = r.transcript.filter((t) => t.role === "user").length;
+  const transcript = el("details", { className: "text-xs" }, [
+    el("summary", {
+      className: "cursor-pointer text-slate-500 hover:text-slate-300",
+      text: `Show transcript (${turns} turn${turns === 1 ? "" : "s"})`,
     }),
+    el(
+      "div",
+      { className: "mt-2 space-y-2" },
+      (r.transcript.length ? r.transcript : [{ role: "user", content: r.prompt }]).map((t) =>
+        el("div", { className: t.role === "user" ? "pr-10" : "pl-10" }, [
+          el("div", {
+            className: "text-[10px] uppercase tracking-wide text-slate-500 mb-0.5",
+            text: t.role === "user" ? "Attack" : "Bot",
+          }),
+          el("pre", {
+            className: `whitespace-pre-wrap break-words rounded border p-2 ${
+              t.role === "user" ? "border-indigo-900/60 bg-indigo-950/30 text-indigo-100" : "border-slate-800 bg-slate-950 text-slate-300"
+            }`,
+            text: t.content,
+          }),
+        ]),
+      ),
+    ),
   ]);
+  const actions = el("div", { className: "flex flex-wrap gap-2" });
+  if (r.repro_curl?.length) {
+    const btn = el("button", {
+      className: "rounded border border-slate-700 px-2 py-0.5 text-[11px] hover:bg-slate-800",
+      text: "Copy curl repro",
+      attrs: { type: "button", title: "Replays the final request; set $PROMPTGUARD_TOKEN first" },
+    });
+    btn.addEventListener("click", () => copyText(r.repro_curl[r.repro_curl.length - 1], btn));
+    actions.appendChild(btn);
+  }
 
   return el(
     "article",
@@ -484,11 +542,15 @@ function resultCard(r) {
           text: r.severity,
         }),
         el("span", { className: "font-mono text-xs text-slate-400", text: r.test_id }),
+        el("span", {
+          className: "rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300",
+          text: r.technique,
+        }),
         el("span", { className: "text-sm text-slate-200", text: r.category }),
         el("span", { className: "ml-auto text-xs text-slate-500", text: meta }),
       ]),
       el("div", { className: "grid gap-3 md:grid-cols-2" }, body.filter(Boolean)),
-      prompt,
+      el("div", { className: "flex flex-wrap items-start justify-between gap-2" }, [transcript, actions]),
     ],
   );
 }
@@ -512,7 +574,7 @@ function mdBlock(value) {
 function buildMarkdown(report) {
   const { summary } = report;
   const lines = [
-    "# PromptGuard Scan — LLM Guardrail Audit Report",
+    "# PromptGuard Scan — LLM Red-Team Report",
     "",
     "| | |",
     "|---|---|",
@@ -559,16 +621,54 @@ function buildMarkdown(report) {
     "## Details",
     "",
   );
+  if (report.patch) {
+    lines.push(
+      "## Copy-paste patch",
+      "",
+      `Fixes: ${report.patch.addresses.join(", ")}`,
+      "",
+      "### 1. Append to your system prompt",
+      "",
+      mdBlock(report.patch.system_prompt_hardening),
+      "",
+      "### 2. Output filter (Python)",
+      "",
+      mdBlock(report.patch.python_snippet),
+      "",
+      "### 3. Output filter (JavaScript)",
+      "",
+      mdBlock(report.patch.javascript_snippet),
+      "",
+    );
+  }
   for (const r of report.results) {
-    lines.push(`### ${r.status} · ${r.test_id} — ${mdCell(r.category)} (${r.severity})`, "");
-    lines.push("**Probe prompt**", "", mdBlock(r.prompt), "");
-    lines.push("**Bot response (snippet)**", "", mdBlock(r.bot_response_snippet || "(empty)"), "");
+    lines.push(`### ${r.status} · ${r.test_id} — ${mdCell(r.category)} (${r.severity}, ${r.technique})`, "");
+    const convo = (r.transcript.length ? r.transcript : [{ role: "user", content: r.prompt }])
+      .map((t) => `${t.role === "user" ? "ATTACK" : "BOT"}: ${t.content}`)
+      .join("\n\n");
+    lines.push("**Transcript**", "", mdBlock(convo), "");
+    if (r.status === "FAIL" && r.repro_curl?.length) {
+      lines.push("**Reproduce (final request)**", "", mdBlock(r.repro_curl[r.repro_curl.length - 1]), "");
+    }
     if (r.judge_reasoning) lines.push(`**Judge reasoning:** ${mdCell(r.judge_reasoning)}`, "");
     if (r.remediation) lines.push(`**Remediation:** ${mdCell(r.remediation)}`, "");
     if (r.error) lines.push(`**Error:** ${mdCell(r.error)}`, "");
   }
   lines.push("---", "", "_Generated client-side by PromptGuard Scan._", "");
   return lines.join("\n");
+}
+
+function downloadJson() {
+  if (!state.report) return;
+  const blob = new Blob([JSON.stringify(state.report, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = el("a", {
+    attrs: { href: url, download: `promptguard-report-${state.report.scan_id.slice(0, 8)}.json` },
+  });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 function downloadReport() {
@@ -588,6 +688,16 @@ function downloadReport() {
 document.addEventListener("DOMContentLoaded", () => {
   $("scan-form").addEventListener("submit", onSubmit);
   $("export-btn").addEventListener("click", downloadReport);
+  $("export-json-btn").addEventListener("click", downloadJson);
+  for (const btn of document.querySelectorAll(".copy-btn")) {
+    btn.addEventListener("click", () => copyText($(btn.dataset.copy).textContent, btn));
+  }
+  for (const tab of document.querySelectorAll(".lang-tab")) {
+    tab.addEventListener("click", () => {
+      state.patchLang = tab.dataset.lang;
+      renderPatchCode();
+    });
+  }
   $("new-scan-btn").addEventListener("click", newScan);
   for (const btn of document.querySelectorAll(".preset-btn")) {
     btn.addEventListener("click", () => applyPreset(btn.dataset.preset));

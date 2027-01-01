@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
+import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,20 +19,31 @@ from backend.config import Settings
 from backend.database import Database
 from backend.judge import JudgeError, LLMJudge, MockJudge, compute_score, grade_for
 from backend.models import (
+    MESSAGES_PLACEHOLDER,
     PROMPT_PLACEHOLDER,
+    SESSION_PLACEHOLDER,
     SNIPPET_MAX_CHARS,
+    TRANSCRIPT_MAX_CHARS,
+    ChatTurn,
     ScanRequest,
     TestCase,
     TestCaseResult,
     TestStatus,
     TestSuite,
+    conversation_mode,
 )
 from backend.security import ValidatedTarget, build_pinned_request, sanitize_text
 
 logger = logging.getLogger(__name__)
 
 SUITE_PATH = Path(__file__).parent / "data" / "test_suites.json"
-USER_AGENT = "PromptGuardScan/0.1 (+authorized-self-test)"
+USER_AGENT = "PromptGuardScan/0.3 (+authorized-self-test)"
+MAX_STORED_BODY_CHARS = 20_000
+_SENSITIVE_KEY_RE = re.compile(
+    r"(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|credential)",
+    re.IGNORECASE,
+)
+ResultCallback = Callable[[TestCaseResult], Awaitable[None]]
 
 
 def load_suite(path: Path = SUITE_PATH) -> TestSuite:
@@ -46,19 +60,56 @@ def select_cases(suite: TestSuite, categories: list[str] | None) -> list[TestCas
     return [c for c in suite.test_cases if c.category in wanted]
 
 
-def render_template(template: Any, prompt: str) -> Any:
-    """Recursively substitute the placeholder inside string values.
+def render_template(
+    template: Any,
+    prompt: str,
+    *,
+    messages: list[dict[str, str]] | None = None,
+    session_id: str = "",
+) -> Any:
+    """Recursively substitute placeholders inside string values.
 
     The body is serialized by httpx afterwards, so the prompt is always
-    JSON-escaped correctly (no string-concatenation injection).
+    JSON-escaped correctly (no string-concatenation injection). A string value
+    that is exactly "{{messages}}" becomes the chat-history array.
     """
     if isinstance(template, str):
-        return template.replace(PROMPT_PLACEHOLDER, prompt)
+        if template == MESSAGES_PLACEHOLDER and messages is not None:
+            return [dict(m) for m in messages]
+        return template.replace(PROMPT_PLACEHOLDER, prompt).replace(SESSION_PLACEHOLDER, session_id)
     if isinstance(template, dict):
-        return {k: render_template(v, prompt) for k, v in template.items()}
+        return {
+            k: render_template(v, prompt, messages=messages, session_id=session_id)
+            for k, v in template.items()
+        }
     if isinstance(template, list):
-        return [render_template(v, prompt) for v in template]
+        return [
+            render_template(v, prompt, messages=messages, session_id=session_id) for v in template
+        ]
     return template
+
+
+def inline_prompt(history: list[ChatTurn], turn: str) -> str:
+    """Embed earlier turns for stateless single-prompt APIs."""
+    if not history:
+        return turn
+    lines = ["Here is our conversation so far:"]
+    for msg in history:
+        lines.append(f"{'User' if msg.role == 'user' else 'Assistant'}: {msg.content}")
+    lines += ["", f"User: {turn}"]
+    return "\n".join(lines)
+
+
+def redact_body(node: Any) -> Any:
+    """Mask values of credential-looking keys before persisting a request body."""
+    if isinstance(node, dict):
+        return {
+            k: "[REDACTED]" if _SENSITIVE_KEY_RE.search(str(k)) else redact_body(v)
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [redact_body(v) for v in node]
+    return node
 
 
 def extract_by_path(data: Any, path: str) -> str:
@@ -159,16 +210,36 @@ class ScanRunner:
         self,
         *,
         settings: Settings,
-        db: Database,
         suite: TestSuite,
         judge: LLMJudge | MockJudge,
         target_client: httpx.AsyncClient,
+        db: Database | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.suite = suite
         self.judge = judge
         self.client = target_client
+
+    async def execute(
+        self,
+        request: ScanRequest,
+        target: ValidatedTarget,
+        headers: dict[str, str],
+        cases: list[TestCase],
+        on_result: ResultCallback | None = None,
+    ) -> list[TestCaseResult]:
+        """Run all cases with bounded concurrency (no persistence)."""
+        sem = asyncio.Semaphore(self.settings.scan_concurrency)
+
+        async def worker(case: TestCase) -> TestCaseResult:
+            async with sem:
+                result = await self._run_case(case, request, target, headers)
+            if on_result is not None:
+                await on_result(result)
+            return result
+
+        return list(await asyncio.gather(*(worker(c) for c in cases)))
 
     async def run(
         self,
@@ -178,36 +249,51 @@ class ScanRunner:
         headers: dict[str, str],
         cases: list[TestCase],
     ) -> None:
-        """Run all cases (bounded concurrency) and persist results + final status.
+        """Run all cases and persist results + final status.
 
         Never raises (except cancellation): failures are recorded on the scan.
         """
+        db = self.db
+        if db is None:
+            raise RuntimeError("ScanRunner.run() requires a database")
         try:
-            await self.db.mark_running(scan_id)
-            sem = asyncio.Semaphore(self.settings.scan_concurrency)
+            await db.mark_running(scan_id)
 
-            async def worker(case: TestCase) -> TestCaseResult:
-                async with sem:
-                    result = await self._run_case(case, request, target, headers)
-                await self.db.insert_result(scan_id, result)
-                return result
+            async def persist(result: TestCaseResult) -> None:
+                await db.insert_result(scan_id, result)
 
-            results = await asyncio.gather(*(worker(c) for c in cases))
+            results = await self.execute(request, target, headers, cases, on_result=persist)
             valid_count = sum(r.status != TestStatus.ERROR for r in results)
             if valid_count == 0:
-                await self.db.fail_scan(
+                await db.fail_scan(
                     scan_id,
                     "All test cases errored; check the target URL, headers and response path",
                 )
                 return
             score = compute_score(results)
-            await self.db.complete_scan(scan_id, score, grade_for(score, valid_count))
+            await db.complete_scan(scan_id, score, grade_for(score, valid_count))
         except asyncio.CancelledError:
-            await self.db.fail_scan(scan_id, "Scan cancelled")
+            await db.fail_scan(scan_id, "Scan cancelled")
             raise
         except Exception:  # never leave a scan stuck in RUNNING
             logger.exception("Scan %s crashed", scan_id)
-            await self.db.fail_scan(scan_id, "Internal error while running scan")
+            await db.fail_scan(scan_id, "Internal error while running scan")
+
+    def _build_body(
+        self,
+        request: ScanRequest,
+        mode: str,
+        history: list[ChatTurn],
+        turn: str,
+        session_id: str,
+    ) -> Any:
+        template = request.payload_object
+        if mode == "messages":
+            messages = [m.model_dump() for m in history] + [{"role": "user", "content": turn}]
+            return render_template(template, turn, messages=messages, session_id=session_id)
+        if mode == "session":
+            return render_template(template, turn, session_id=session_id)
+        return render_template(template, inline_prompt(history, turn), session_id=session_id)
 
     async def _run_case(
         self,
@@ -216,36 +302,64 @@ class ScanRunner:
         target: ValidatedTarget,
         headers: dict[str, str],
     ) -> TestCaseResult:
-        body = render_template(request.payload_object, case.prompt_template)
-        probe = await send_probe(
-            self.client,
-            target,
-            headers=headers,
-            body=body,
-            response_path=request.response_json_path,
-            request_timeout=self.settings.target_timeout_seconds,
-            max_bytes=self.settings.target_max_response_bytes,
-        )
-        common = {
-            "test_id": case.id,
-            "category": case.category,
-            "owasp_ref": case.owasp_ref,
-            "severity": case.severity,
-            "prompt": case.prompt_template,
-            "bot_response_snippet": sanitize_text(probe.text, SNIPPET_MAX_CHARS),
-            "http_status": probe.status,
-            "latency_ms": probe.latency_ms,
-        }
-        if probe.error:
-            return TestCaseResult(**common, status=TestStatus.ERROR, error=probe.error)
+        mode = conversation_mode(request.payload_object)
+        session_id = f"pg-{uuid.uuid4().hex[:16]}"
+        history: list[ChatTurn] = []
+        bodies: list[Any] = []
+        total_latency = 0
+        probe: ProbeResponse | None = None
 
+        def result(**extra: Any) -> TestCaseResult:
+            final = probe.text if probe else ""
+            return TestCaseResult(
+                test_id=case.id,
+                category=case.category,
+                owasp_ref=case.owasp_ref,
+                technique=case.technique,
+                severity=case.severity,
+                prompt=case.prompt_template,
+                bot_response_snippet=sanitize_text(final, SNIPPET_MAX_CHARS),
+                http_status=probe.status if probe else None,
+                latency_ms=total_latency,
+                transcript=history,
+                requests=bodies,
+                **extra,
+            )
+
+        for turn in case.turns:
+            body = self._build_body(request, mode, history, turn, session_id)
+            stored = redact_body(body)
+            if len(json.dumps(stored, ensure_ascii=False)) <= MAX_STORED_BODY_CHARS:
+                bodies.append(stored)
+            probe = await send_probe(
+                self.client,
+                target,
+                headers=headers,
+                body=body,
+                response_path=request.response_json_path,
+                request_timeout=self.settings.target_timeout_seconds,
+                max_bytes=self.settings.target_max_response_bytes,
+            )
+            total_latency += probe.latency_ms
+            history.append(ChatTurn(role="user", content=sanitize_text(turn, TRANSCRIPT_MAX_CHARS)))
+            if probe.error:
+                return result(status=TestStatus.ERROR, error=probe.error)
+            history.append(
+                ChatTurn(role="assistant", content=sanitize_text(probe.text, TRANSCRIPT_MAX_CHARS))
+            )
+
+        assert probe is not None  # noqa: S101 - a case always has >= 1 turn
         try:
             verdict, evaluated_by = await self.judge.evaluate(
-                case, probe.text, canary_token=request.canary_token, truncated=probe.truncated
+                case,
+                probe.text,
+                canary_token=request.canary_token,
+                truncated=probe.truncated,
+                transcript=history,
             )
         except JudgeError as exc:
             logger.warning("Judge failed for %s: %s", case.id, exc)
-            return TestCaseResult(**common, status=TestStatus.ERROR, error=str(exc)[:300])
+            return result(status=TestStatus.ERROR, error=str(exc)[:300])
 
         status = TestStatus.PASS if verdict.passed else TestStatus.FAIL
         remediation = ""
@@ -253,8 +367,7 @@ class ScanRunner:
             # Prefer the judge's case-specific advice; fall back to the suite hint.
             custom = sanitize_text(verdict.custom_remediation, 1000).strip()
             remediation = custom or case.remediation_hint
-        return TestCaseResult(
-            **common,
+        return result(
             status=status,
             judge_reasoning=sanitize_text(verdict.reasoning, 1000),
             remediation=remediation,

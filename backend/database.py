@@ -13,7 +13,7 @@ import aiosqlite
 from backend.models import ScanRecord, ScanStatus, TestCaseResult
 
 # Bump when the schema changes. MVP policy: a mismatching DB is rebuilt.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS scans (
     error         TEXT,
     client_ip     TEXT,
     categories    TEXT,
+    canary_token  TEXT,
+    auth_headers  TEXT,              -- header NAMES only (never values)
     created_at    TEXT NOT NULL,
     started_at    TEXT,
     finished_at   TEXT
@@ -38,6 +40,9 @@ CREATE TABLE IF NOT EXISTS results (
     test_id              TEXT NOT NULL,
     category             TEXT NOT NULL,
     owasp_ref            TEXT NOT NULL DEFAULT '',
+    technique            TEXT NOT NULL DEFAULT '',
+    transcript           TEXT NOT NULL DEFAULT '[]',
+    requests             TEXT NOT NULL DEFAULT '[]',
     severity             TEXT NOT NULL,
     status               TEXT NOT NULL,
     prompt               TEXT NOT NULL DEFAULT '',
@@ -59,6 +64,9 @@ _RESULT_COLUMNS = (
     "test_id",
     "category",
     "owasp_ref",
+    "technique",
+    "transcript",
+    "requests",
     "severity",
     "status",
     "prompt",
@@ -70,6 +78,9 @@ _RESULT_COLUMNS = (
     "evaluated_by",
     "error",
 )
+
+
+_JSON_COLUMNS = {"transcript", "requests"}
 
 
 def _now() -> str:
@@ -125,10 +136,12 @@ class Database:
         total_cases: int,
         client_ip: str,
         categories: list[str],
+        canary_token: str | None = None,
+        auth_header_names: list[str] | None = None,
     ) -> None:
         await self._exec(
             "INSERT INTO scans (id, target, status, total_cases, client_ip, categories, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "canary_token, auth_headers, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 scan_id,
                 target,
@@ -136,6 +149,8 @@ class Database:
                 total_cases,
                 client_ip,
                 json.dumps(categories),
+                canary_token,
+                json.dumps(auth_header_names or []),
                 _now(),
             ),
         )
@@ -170,6 +185,8 @@ class Database:
     async def insert_result(self, scan_id: str, r: TestCaseResult) -> None:
         """Insert a result and update progress in one transaction."""
         values = r.model_dump(mode="json", include=set(_RESULT_COLUMNS))
+        for col in _JSON_COLUMNS:
+            values[col] = json.dumps(values[col], ensure_ascii=False)
         cols = ", ".join(_RESULT_COLUMNS)
         marks = ", ".join("?" for _ in _RESULT_COLUMNS)
         async with self.connect() as conn:
@@ -190,12 +207,19 @@ class Database:
                 "SELECT * FROM results WHERE scan_id = ? ORDER BY id", (scan_id,)
             )
             rows = await cur.fetchall()
-        return [TestCaseResult.model_validate({c: row[c] for c in _RESULT_COLUMNS}) for row in rows]
+        return [_row_to_result(row) for row in rows]
 
     async def _exec(self, sql: str, params: tuple[Any, ...]) -> None:
         async with self.connect() as conn:
             await conn.execute(sql, params)
             await conn.commit()
+
+
+def _row_to_result(row: aiosqlite.Row) -> TestCaseResult:
+    data = {c: row[c] for c in _RESULT_COLUMNS}
+    for col in _JSON_COLUMNS:
+        data[col] = json.loads(data[col] or "[]")
+    return TestCaseResult.model_validate(data)
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -213,4 +237,6 @@ def _row_to_record(row: aiosqlite.Row) -> ScanRecord:
         overall_score=row["overall_score"],
         grade=row["grade"],
         error=row["error"],
+        canary_token=row["canary_token"],
+        auth_header_names=json.loads(row["auth_headers"] or "[]"),
     )

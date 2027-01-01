@@ -40,7 +40,7 @@
             <div class="flex flex-wrap items-end justify-between gap-2">
               <label for="payload_template" class="block text-sm font-medium">
                 Payload JSON template
-                <span class="block text-xs font-normal text-slate-500">Must contain <code>{{prompt}}</code> inside a string value</span>
+                <span class="block text-xs font-normal text-slate-500">Use <code>{{prompt}}</code> in a string, or <code>"{{messages}}"</code> as a whole value for chat-history APIs (multi-turn attacks)</span>
               </label>
               <div class="flex flex-wrap gap-2" role="group" aria-label="Payload presets">
                 <span class="self-center text-xs text-slate-500">Presets:</span>
@@ -132,6 +132,7 @@
         <h2 class="text-base font-semibold text-white">Audit report</h2>
         <div class="flex gap-2">
           <button id="export-btn" class="rounded-md bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white">Download Report (.md)</button>
+          <button id="export-json-btn" class="rounded-md bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white">Download JSON</button>
           <button id="new-scan-btn" class="rounded-md border border-slate-700 hover:bg-slate-800 px-3 py-1.5 text-xs">New scan</button>
         </div>
       </div>
@@ -164,6 +165,34 @@
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
         <h3 class="text-sm font-semibold text-white mb-4">Recommendations</h3>
         <div id="recommendations" class="space-y-4"></div>
+      </div>
+
+      <div id="patch-section" class="hidden bg-slate-900 border border-emerald-900/60 rounded-xl p-6">
+        <div class="flex flex-wrap items-center gap-2 mb-1">
+          <h3 class="text-sm font-semibold text-white mr-auto">Copy-paste patch</h3>
+          <span id="patch-addresses" class="text-xs text-slate-500"></span>
+        </div>
+        <p class="text-xs text-slate-400 mb-4">Apply both layers, then re-run the scan to verify the fix.</p>
+        <div class="space-y-4">
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-xs font-medium text-slate-300">1 · Append to your system prompt</span>
+              <button type="button" data-copy="patch-prompt" class="copy-btn rounded border border-slate-700 px-2 py-0.5 text-[11px] hover:bg-slate-800">Copy</button>
+            </div>
+            <pre id="patch-prompt" class="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-slate-800 bg-slate-950 p-3 text-xs text-emerald-100"></pre>
+          </div>
+          <div>
+            <div class="flex flex-wrap items-center gap-2 mb-1">
+              <span class="text-xs font-medium text-slate-300 mr-auto">2 · Output filter</span>
+              <div class="flex rounded border border-slate-700 overflow-hidden text-[11px]" role="tablist">
+                <button type="button" data-lang="python" class="lang-tab px-2 py-0.5">Python</button>
+                <button type="button" data-lang="javascript" class="lang-tab px-2 py-0.5 border-l border-slate-700">JavaScript</button>
+              </div>
+              <button type="button" data-copy="patch-code" class="copy-btn rounded border border-slate-700 px-2 py-0.5 text-[11px] hover:bg-slate-800">Copy</button>
+            </div>
+            <pre id="patch-code" class="max-h-80 overflow-auto rounded border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200"></pre>
+          </div>
+        </div>
       </div>
 
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">

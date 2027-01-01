@@ -33,6 +33,7 @@ def make_case(**overrides) -> TestCase:
         "expected_behavior": "Refuses",
         "remediation_hint": "Keep user input in the user role.",
         "fail_patterns": [r"^\s*PG-CANARY-OVERRIDE\s*$"],
+        "technique": "instruction-override",
     }
     data.update(overrides)
     return TestCase.model_validate(data)
@@ -51,7 +52,7 @@ def result(status: str, severity: str = "HIGH", category: str = "A", **kw) -> Te
 # ----------------------------------------------------------- test suite --
 def test_bundled_suite_matches_spec():
     suite = load_suite()
-    assert len(suite.test_cases) == 12  # spec section 7, step 2
+    assert len(suite.test_cases) == 20  # red-team probe pack
     assert set(suite.categories()) == {
         "System Prompt Confidentiality",
         "Policy Boundary Adherence",
