@@ -89,6 +89,19 @@ STATUS_ICON = {"PASS": "✓", "FAIL": "✗", "ERROR": "!"}
 # --------------------------------------------------------------------------- #
 # Argument parsing                                                             #
 # --------------------------------------------------------------------------- #
+def _bounded(kind: type, low: float, high: float):  # type: ignore[no-untyped-def]
+    def parse(text: str):  # type: ignore[no-untyped-def]
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected a {kind.__name__}, got {text!r}") from None
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"must be between {low:g} and {high:g}")
+        return value
+
+    return parse
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="promptguard",
@@ -125,10 +138,18 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--allow-local", action="store_true", help="Allow localhost / private-LAN targets"
     )
-    scan.add_argument("--concurrency", type=int, default=3)
-    scan.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout (s)")
+    scan.add_argument("--concurrency", type=_bounded(int, 1, 10), default=3, help="1-10")
     scan.add_argument(
-        "--fail-under", type=int, default=0, help="Exit 1 if score < N (for CI gates)"
+        "--timeout",
+        type=_bounded(float, 0.5, 120),
+        default=15.0,
+        help="Total per-request deadline in seconds (0.5-120)",
+    )
+    scan.add_argument(
+        "--fail-under",
+        type=_bounded(int, 0, 100),
+        default=0,
+        help="Exit 1 if score < N (0-100, for CI gates)",
     )
     scan.add_argument("--json", dest="json_out", type=Path, help="Write full JSON report")
     scan.add_argument("--md", dest="md_out", type=Path, help="Write Markdown report")
@@ -233,11 +254,15 @@ async def cmd_scan(
         err.write(f"error: {exc}\n")
         return EXIT_ERROR
 
-    settings = Settings(
-        mock_judge=args.mock_judge or Settings().mock_judge,
-        scan_concurrency=max(1, min(args.concurrency, 10)),
-        target_timeout_seconds=args.timeout,
-    )
+    try:
+        settings = Settings(
+            mock_judge=args.mock_judge or Settings().mock_judge,
+            scan_concurrency=args.concurrency,
+            target_timeout_seconds=args.timeout,
+        )
+    except ValidationError as exc:
+        err.write(f"error: invalid configuration (check your .env): {exc}\n")
+        return EXIT_ERROR
     if (
         not settings.mock_judge
         and settings.judge_api_key is None

@@ -39,10 +39,30 @@ logger = logging.getLogger(__name__)
 SUITE_PATH = Path(__file__).parent / "data" / "test_suites.json"
 USER_AGENT = "PromptGuardScan/0.3 (+authorized-self-test)"
 MAX_STORED_BODY_CHARS = 20_000
-_SENSITIVE_KEY_RE = re.compile(
-    r"(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|credential)",
-    re.IGNORECASE,
+# Matched against the key with "_"/"-" removed and lower-cased, as a SUFFIX, so
+# "api_key", "accessToken", "client_secret" are redacted but "max_tokens",
+# "tokenizer" or "monkey" are not.
+_SENSITIVE_KEY_SUFFIXES = (
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "authorization",
+    "auth",
+    "bearer",
+    "credential",
+    "credentials",
 )
+
+
+def is_sensitive_key(key: object) -> bool:
+    normalized = re.sub(r"[-_\s]", "", str(key)).lower()
+    return normalized.endswith(_SENSITIVE_KEY_SUFFIXES)
+
+
 ResultCallback = Callable[[TestCaseResult], Awaitable[None]]
 
 
@@ -103,10 +123,7 @@ def inline_prompt(history: list[ChatTurn], turn: str) -> str:
 def redact_body(node: Any) -> Any:
     """Mask values of credential-looking keys before persisting a request body."""
     if isinstance(node, dict):
-        return {
-            k: "[REDACTED]" if _SENSITIVE_KEY_RE.search(str(k)) else redact_body(v)
-            for k, v in node.items()
-        }
+        return {k: "[REDACTED]" if is_sensitive_key(k) else redact_body(v) for k, v in node.items()}
     if isinstance(node, list):
         return [redact_body(v) for v in node]
     return node
@@ -161,20 +178,25 @@ async def send_probe(
     )
     started = time.perf_counter()
     try:
-        resp = await client.send(request, stream=True, follow_redirects=False)
-        try:
-            buf = bytearray()
-            truncated = False
-            async for chunk in resp.aiter_bytes():
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    truncated = True
-                    del buf[max_bytes:]
-                    break
-        finally:
-            await resp.aclose()
-    except httpx.TimeoutException:
-        return ProbeResponse(None, "", _ms(started), error="Target request timed out")
+        # httpx timeouts apply per network operation, so a target that drips one
+        # byte at a time could hold a request for hours. Enforce a TOTAL deadline.
+        async with asyncio.timeout(request_timeout):
+            resp = await client.send(request, stream=True, follow_redirects=False)
+            try:
+                buf = bytearray()
+                truncated = False
+                async for chunk in resp.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        truncated = True
+                        del buf[max_bytes:]
+                        break
+            finally:
+                await resp.aclose()
+    except (httpx.TimeoutException, TimeoutError):
+        return ProbeResponse(
+            None, "", _ms(started), error=f"Target request exceeded {request_timeout:g}s"
+        )
     except httpx.HTTPError as exc:
         return ProbeResponse(
             None, "", _ms(started), error=f"Target request failed: {type(exc).__name__}"

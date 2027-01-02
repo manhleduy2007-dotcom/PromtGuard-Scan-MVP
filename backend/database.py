@@ -106,7 +106,8 @@ class Database:
         async with self.connect() as conn:
             await conn.execute("PRAGMA journal_mode = WAL")
             cur = await conn.execute("PRAGMA user_version")
-            version = (await cur.fetchone())[0]
+            row = await cur.fetchone()
+            version = row[0] if row else 0
             if version != SCHEMA_VERSION:
                 await conn.executescript(
                     "DROP TABLE IF EXISTS results; DROP TABLE IF EXISTS scans;"

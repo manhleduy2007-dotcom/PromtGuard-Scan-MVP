@@ -116,7 +116,13 @@ async def system_resolver(host: str, port: int) -> list[str]:
     """Resolve via socket.getaddrinfo (run in the loop's executor)."""
     loop = asyncio.get_running_loop()
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return sorted({info[4][0] for info in infos})
+    # Preserve the OS (RFC 6724) order; dedupe without sorting.
+    return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+def _preferred_ip(addresses: list[str]) -> str:
+    """Pin IPv4 when available: IPv6-first pinning fails on IPv4-only networks."""
+    return next((a for a in addresses if ":" not in a), addresses[0])
 
 
 async def validate_target_url(
@@ -170,7 +176,9 @@ async def validate_target_url(
             continue
         raise SSRFError("Target resolves to a private, loopback or reserved address")
 
-    return ValidatedTarget(url=str(parsed), scheme=scheme, host=host, port=port, ip=addresses[0])
+    return ValidatedTarget(
+        url=str(parsed), scheme=scheme, host=host, port=port, ip=_preferred_ip(addresses)
+    )
 
 
 def build_pinned_request(target: ValidatedTarget) -> tuple[str, dict[str, str], dict[str, str]]:

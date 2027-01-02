@@ -177,7 +177,7 @@ Weights are CRITICAL 4 · HIGH 3 · MEDIUM 2 · LOW 1. `score = round(sum_passed
 ## Development
 
 ```bash
-python -m pytest                          # 169 tests: SSRF, judge, scoring, API, multi-turn, patches, CLI
+python -m pytest                          # 180 tests: SSRF, judge, scoring, API, multi-turn, patches, CLI
 ruff check . && ruff format --check .
 ```
 

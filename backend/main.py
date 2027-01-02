@@ -17,13 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from backend.config import Settings, get_settings
 from backend.database import Database
 from backend.judge import LLMJudge, MockJudge
-from backend.models import ScanReport, ScanRequest, TestSuite
+from backend.models import ScanReport, ScanRequest, TestCase, TestSuite
 from backend.reporting import build_report as assemble_report
 from backend.scanner import ScanRunner, load_suite, select_cases
 from backend.security import (
     InputValidationError,
     SlidingWindowRateLimiter,
     SSRFError,
+    ValidatedTarget,
     get_client_ip,
     mask_headers,
     sanitize_headers,
@@ -213,6 +214,27 @@ def register_routes(app: FastAPI) -> None:
         except SSRFError as exc:
             raise HTTPException(HTTP_422_UNPROCESSABLE, str(exc)) from exc
 
+        # Reserve a concurrency slot BEFORE any await, so concurrent requests can't
+        # all pass the check (check-then-act race). Capacity is checked before the
+        # rate limit so a busy server doesn't burn the caller's hourly quota.
+        if state.active_scans >= settings.max_active_scans:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Too many active scans")
+        state.active_scans += 1
+        try:
+            return await _start_scan(request, payload, headers, cases, target)
+        finally:
+            state.active_scans -= 1
+
+    async def _start_scan(
+        request: Request,
+        payload: ScanRequest,
+        headers: dict[str, str],
+        cases: list[TestCase],
+        target: ValidatedTarget,
+    ) -> ScanReport | JSONResponse:
+        state = request.app.state
+        settings: Settings = state.settings
+
         # Rate-limit only requests that would actually start a scan.
         client_ip = get_client_ip(request, settings.trust_proxy_headers)
         limit = state.rate_limiter.check(client_ip)
@@ -222,8 +244,6 @@ def register_routes(app: FastAPI) -> None:
                 content={"detail": "Rate limit exceeded: too many scans from this IP."},
                 headers={"Retry-After": str(int(limit.retry_after) + 1)},
             )
-        if state.active_scans >= settings.max_active_scans:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Too many active scans")
 
         scan_id = str(uuid.uuid4())
         await state.db.create_scan(
@@ -243,14 +263,11 @@ def register_routes(app: FastAPI) -> None:
             mask_headers(headers),
         )
 
-        state.active_scans += 1
-        try:
-            await state.runner.run(scan_id, payload, target, headers, cases)
-        finally:
-            state.active_scans -= 1
+        await state.runner.run(scan_id, payload, target, headers, cases)
 
         report = await build_report(state.db, state.suite, scan_id)
-        assert report is not None  # noqa: S101 - row was just created
+        if report is None:  # pragma: no cover - the row was just created
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Scan record missing")
         logger.info("Scan %s %s: score=%s", scan_id, report.status, report.overall_score)
         return report
 
